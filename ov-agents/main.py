@@ -187,7 +187,13 @@ if __name__ == "__main__":
         fs_server = MCPServerStdio(
                 client_session_timeout_seconds=30,
                 name="FS MCP Server",
-                params={"command": "/usr/bin/npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], "env": env_proxy}
+                params={
+                    "command": "/usr/bin/npx", 
+                    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], 
+                    "env": env_proxy,
+                    "stderr": "pipe",  # Suppress stderr output
+                    "stdout": "pipe"   # Suppress stdout output
+                }
         )
     client = AsyncOpenAI(base_url=args.base_url, api_key=API_KEY)
 
