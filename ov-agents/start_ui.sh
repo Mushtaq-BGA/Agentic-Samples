@@ -4,12 +4,12 @@
 # Always use full paths and activate virtual environment
 
 echo "🚀 Starting Agentic Assistant UI..."
-echo "📍 Working directory: /home/ubuntu/demo3"
+echo "📍 Working directory: /home/ubuntu/Agentic-Samples/ov-agents"
 
 # Change to the correct directory
-cd /home/ubuntu/demo3
+cd /home/ubuntu/Agentic-Samples/ov-agents
 
-# Check if virtual environment exists
+# Check if virtual environment exists (use the original demo3 venv for now)
 if [ ! -d "/home/ubuntu/demo3/.venv" ]; then
     echo "❌ Virtual environment not found at /home/ubuntu/demo3/.venv"
     echo "Please create the virtual environment first."
@@ -29,8 +29,8 @@ fi
 echo "✅ Virtual environment activated: $VIRTUAL_ENV"
 
 # Check if main.py exists
-if [ ! -f "/home/ubuntu/demo3/main.py" ]; then
-    echo "❌ main.py not found at /home/ubuntu/demo3/main.py"
+if [ ! -f "/home/ubuntu/Agentic-Samples/ov-agents/main.py" ]; then
+    echo "❌ main.py not found at /home/ubuntu/Agentic-Samples/ov-agents/main.py"
     exit 1
 fi
 
@@ -41,4 +41,4 @@ echo "💡 Use Ctrl+C to stop the server"
 echo ""
 
 # Run the application with full paths
-/home/ubuntu/demo3/.venv/bin/python /home/ubuntu/demo3/main.py --no-proxy "$@"
+/home/ubuntu/demo3/.venv/bin/python /home/ubuntu/Agentic-Samples/ov-agents/main.py --no-proxy "$@"
