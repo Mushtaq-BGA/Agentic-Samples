@@ -1,4 +1,4 @@
-# AI-samples
+# Agentic-Samples
 
 
 A collection of AI and machine learning sample projects and demonstrations.
