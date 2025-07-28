@@ -1,0 +1,12 @@
+[project]
+name = "demo3"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "gradio>=5.38.0",
+    "openai>=1.97.0",
+    "openai-agents==0.0.19",
+    "python-dateutil>=2.9.0.post0",
+]
