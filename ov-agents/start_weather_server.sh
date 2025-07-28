@@ -2,7 +2,7 @@
 
 # Weather MCP Server Startup Script
 # Generic script that works from any cloned location
-
+export ACCUWEATHER_API_KEY='w9I2q1u7O3SAh0SmuH1xG7frTj1ACAtc'
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
