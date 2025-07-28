@@ -51,6 +51,13 @@ with gr.Blocks(title="🎨 AI Image Generator", theme=gr.themes.Soft()) as demo:
         <h2>🎨 AI Image Generator</h2>
         <p style="margin: 5px 0;">OpenVINO FLUX.1-schnell model</p>
     </div>
+    <style>
+        .small-label label {
+            font-size: 0.75rem !important;
+            font-weight: 500 !important;
+            margin-bottom: 4px !important;
+        }
+    </style>
     """)
     
     with gr.Row():
@@ -128,7 +135,8 @@ with gr.Blocks(title="🎨 AI Image Generator", theme=gr.themes.Soft()) as demo:
             output_image = gr.Image(
                 label="🖼️ Generated Image",
                 type="pil",
-                height=350
+                height=450,
+                elem_classes="small-label"
             )
     
     # Connect the generate function
