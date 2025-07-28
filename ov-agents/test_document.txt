@@ -1,0 +1,15 @@
+This is a sample test document for file upload functionality.
+
+Key Features:
+- Weather information retrieval
+- File system operations
+- Text analysis capabilities
+- Image processing support
+
+You can upload this file to test the new upload feature in the Gradio interface.
+
+Sample data:
+Temperature: 25°C
+Humidity: 60%
+Wind Speed: 10 km/h
+Location: Bengaluru, India

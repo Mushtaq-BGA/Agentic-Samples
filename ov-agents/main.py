@@ -175,7 +175,7 @@ if __name__ == "__main__":
             weather_server = MCPServerStdio(
                 name="Weather MCP Server",
                 client_session_timeout_seconds=300,
-                params={"command": "/home/ubuntu/demo3/.venv/bin/python", "args": ["-m", "mcp_weather_server"],"env":env_proxy}
+                params={"command": "/home/ubuntu/Agentic-Samples/ov-agents/.venv/bin/python", "args": ["-m", "mcp_weather_server"],"env":env_proxy}
             )
         else:
             # print(f"Using SSE weather MCP server at: {args.mcp_server_url}")  # Suppressed
@@ -187,7 +187,13 @@ if __name__ == "__main__":
         fs_server = MCPServerStdio(
                 client_session_timeout_seconds=30,
                 name="FS MCP Server",
-                params={"command": "/usr/bin/npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], "env": env_proxy}
+                params={
+                    "command": "/usr/bin/npx", 
+                    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], 
+                    "env": env_proxy,
+                    "stderr": "pipe",  # Suppress stderr output
+                    "stdout": "pipe"   # Suppress stdout output
+                }
         )
     client = AsyncOpenAI(base_url=args.base_url, api_key=API_KEY)
 
