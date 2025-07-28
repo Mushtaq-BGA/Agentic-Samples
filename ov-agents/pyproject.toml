@@ -8,5 +8,7 @@ dependencies = [
     "gradio>=5.38.0",
     "openai>=1.97.0",
     "openai-agents==0.0.19",
+    "postgres-mcp>=0.3.0",
     "python-dateutil>=2.9.0.post0",
+    "streamlit>=1.47.1",
 ]

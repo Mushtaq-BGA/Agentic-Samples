@@ -57,15 +57,20 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"  # Suppress TensorFlow logs
 os.environ["TRANSFORMERS_VERBOSITY"] = "error"
 
+# Set AccuWeather API key for weather MCP server
+os.environ["ACCUWEATHER_API_KEY"] = "w9I2q1u7O3SAh0SmuH1xG7frTj1ACAtc"
+
 RunConfig.tracing_disabled = True  # Disable tracing for cleaner output
 
 async def run(query, agent, OVMS_MODEL_PROVIDER, stream: bool = False):
-    global fs_server, weather_server
+    global fs_server, weather_server, postgres_server
     try:
         if fs_server:
             await fs_server.connect()
         if weather_server:
             await weather_server.connect()
+        if postgres_server:
+            await postgres_server.connect()
     except Exception as e:
         # Completely suppress any connection messages
         pass
@@ -142,14 +147,30 @@ if __name__ == "__main__":
         sys.stderr = original_stderr
     
     # Initialize global server variables
-    global fs_server, weather_server
+    global fs_server, weather_server, postgres_server
     
     # Initialize MCP servers only if not skipping
     if args.skip_mcp:
         # print("Skipping MCP server initialization")  # Suppressed for cleaner output
         fs_server = None
         weather_server = None
+        postgres_server = None
     else:
+        # PostgreSQL MCP Server
+        postgres_server = MCPServerStdio(
+            name="PostgreSQL MCP Server",
+            client_session_timeout_seconds=300,
+            params={
+                "command": "uv",
+                "args": ["run", "postgres-mcp", "--access-mode=unrestricted"],
+                "env": {
+                    "DATABASE_URI": "postgresql://postgres:postgres123@127.0.0.1:5432/postgres"
+                },
+                "stderr": "pipe",  # Suppress stderr output
+                "stdout": "pipe"   # Suppress stdout output
+            }
+        )
+        
         if platform.system() == "Windows":
             weather_server = MCPServerStdio(
                 name="Weather MCP Server",
@@ -183,7 +204,7 @@ if __name__ == "__main__":
 
     agent = Agent(
         name="Assistant",
-        mcp_servers=[server for server in [fs_server, weather_server] if server is not None],
+        mcp_servers=[server for server in [fs_server, weather_server, postgres_server] if server is not None],
         model_settings=ModelSettings(tool_choice="auto", temperature=0.0),
     )
     print("Agent created...")  # Debug print
@@ -199,6 +220,8 @@ if __name__ == "__main__":
                 await fs_server.connect()
             if weather_server:
                 await weather_server.connect()
+            if postgres_server:
+                await postgres_server.connect()
         except Exception as e:
             # Completely suppress connection errors
             pass
@@ -223,24 +246,6 @@ if __name__ == "__main__":
                 return f"Error: {str(e)}"
             else:
                 return "Sorry, I encountered an issue processing your request."
-    
-    # Chat history function
-    def chat_with_agent(message, history):
-        if not message.strip():
-            return history, ""
-        
-        # Add user message to history
-        history.append([message, None])
-        
-        # Get agent response
-        try:
-            response = asyncio.run(run_agent(message))
-            history[-1][1] = response
-        except Exception as e:
-            error_msg = f"Error: {str(e)}" if args.verbose else "Sorry, I encountered an issue processing your request."
-            history[-1][1] = error_msg
-        
-        return history, ""
     
     # Choose between Gradio UI and command line mode
     if args.no_ui:
@@ -337,13 +342,31 @@ if __name__ == "__main__":
                 gap: 8px !important;
                 align-items: center !important;
             }
+            /* Simple, clean loading styles */
+            .progress-bar {
+                height: 3px !important;
+                border-radius: 2px !important;
+                background: #f5f5f5 !important;
+            }
+            .progress-level-inner {
+                height: 3px !important;
+                border-radius: 2px !important;
+                background: #007bff !important;
+                transition: width 0.2s ease !important;
+            }
+            .wrap.progress {
+                margin: 8px 0 !important;
+                max-width: 250px !important;
+            }
             """
             
             # Example queries for quick testing
             examples = [
                 ["What's the weather like in Bengaluru?"],
-                ["What can you help me with?"],
-                ["List files in /tmp directory"]
+                ["What tables are available in the database?"],
+                ["Show me all employees from the database"],
+                ["List files in /tmp directory"],
+                ["What can you help me with?"]
             ]
             
             # Create the interface using Blocks for more control
@@ -371,7 +394,7 @@ if __name__ == "__main__":
                     with gr.Column(scale=2):
                         msg = gr.Textbox(
                             label="Your message",
-                            placeholder="Ask me about weather, files, or anything else...",
+                            placeholder="Ask me about weather, database queries, files, or anything else...",
                             lines=6,
                             scale=1,
                             container=True
@@ -392,34 +415,51 @@ if __name__ == "__main__":
                     with gr.Column(scale=0, min_width=200):
                         with gr.Row():
                             gr.Markdown("**ℹ️ Status:**")
-                            status_display = gr.Markdown("✅ Ready")
+                            status_display = gr.Markdown("🟡 Ready (First request may take longer)")
                     
                     with gr.Column(scale=0, min_width=400):
-                        gr.Markdown("**🔧 Features:** 🌤️Weather  📁Files  💬Chat  🔄Real-time")
+                        gr.Markdown("**🔧 Features:** 🌤️Weather  📁Files  🗄️PostgreSQL  💬Chat  🔄Real-time")
                 
-                # Event handlers
+                # Event handlers  
                 def submit_message(message, history):
-                    return chat_with_agent(message, history)
+                    if not message.strip():
+                        return history, ""
+                    
+                    # Add user message and show typing indicator
+                    history.append([message, "⋯"])  # Use typing dots instead of None
+                    yield history, ""
+                    
+                    # Get response and update
+                    try:
+                        response = asyncio.run(run_agent(message))
+                        history[-1][1] = response
+                    except Exception as e:
+                        error_msg = f"Error: {str(e)}" if args.verbose else "Sorry, I encountered an issue processing your request."
+                        history[-1][1] = error_msg
+                    
+                    yield history, ""
                 
                 def clear_chat():
-                    return []
+                    return [], ""  # Also clear the message box
                 
-                # Wire up the events
+                # Wire up the events to show loading animation
                 submit_btn.click(
                     submit_message,
                     inputs=[msg, chatbot],
-                    outputs=[chatbot, msg]
+                    outputs=[chatbot, msg],
+                    show_progress="full"
                 )
                 
                 msg.submit(
                     submit_message,
                     inputs=[msg, chatbot],
-                    outputs=[chatbot, msg]
+                    outputs=[chatbot, msg],
+                    show_progress="full"
                 )
                 
                 clear_btn.click(
                     clear_chat,
-                    outputs=[chatbot]
+                    outputs=[chatbot, msg]
                 )
                 
                 # Wire up example buttons

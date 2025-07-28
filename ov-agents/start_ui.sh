@@ -9,6 +9,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 echo "🚀 Starting Agentic Assistant UI..."
 echo "📍 Working directory: $SCRIPT_DIR"
 
+# set any environment variables needed
+export ACCUWEATHER_API_KEY='w9I2q1u7O3SAh0SmuH1xG7frTj1ACAtc'
+
 # Change to the script's directory
 cd "$SCRIPT_DIR"
 
@@ -192,5 +195,5 @@ echo "🌐 Will be available at: http://127.0.0.1:7860"
 echo "💡 Use Ctrl+C to stop the server"
 echo ""
 
-# Run the application with relative paths (skip MCP servers by default)
-"$SCRIPT_DIR/.venv/bin/python" "$SCRIPT_DIR/main.py" --skip-mcp "$@"
+# Run the application with relative paths (MCP servers enabled by default)
+"$SCRIPT_DIR/.venv/bin/python" "$SCRIPT_DIR/main.py" "$@"
