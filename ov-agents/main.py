@@ -57,17 +57,6 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"  # Suppress TensorFlow logs
 os.environ["TRANSFORMERS_VERBOSITY"] = "error"
 
-env_proxy = {}
-http_proxy = os.environ.get("http_proxy")
-https_proxy = os.environ.get("https_proxy")
-if http_proxy:
-    env_proxy["http_proxy"] = http_proxy
-if https_proxy:
-    env_proxy["https_proxy"] = https_proxy
-
-# Only print proxy info in verbose mode
-# print(f"Current proxy settings: HTTP={http_proxy}, HTTPS={https_proxy}")
-
 RunConfig.tracing_disabled = True  # Disable tracing for cleaner output
 
 async def run(query, agent, OVMS_MODEL_PROVIDER, stream: bool = False):
@@ -114,13 +103,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run OpenAI Agent with optional query.")
     parser.add_argument("--query", type=str, default="What can you help me with?", help="Query to pass to the agent (only used with --no-ui)")
     parser.add_argument("--model", type=str, default="Qwen/Qwen3-8B", help="Model name to use")
-    parser.add_argument("--base-url", type=str, default="http://localhost:8000/v3", help="Base URL for the OpenAI API")
+    parser.add_argument("--base-url", type=str, default="http://localhost:8002/v3", help="Base URL for the OpenAI API")
     parser.add_argument("--mcp-server-url", type=str, default="http://localhost:8001/sse", help="URL for the MCP server (if using SSE)")
     parser.add_argument("--stream", action="store_true", help="Stream output from the agent")
     parser.add_argument("--no-ui", action="store_true", help="Run in command line mode instead of Gradio UI")
     parser.add_argument("--skip-mcp", action="store_true", help="Skip MCP server connections for testing")
     parser.add_argument("--test-mode", action="store_true", help="Test mode - don't make actual API calls")
-    parser.add_argument("--no-proxy", action="store_true", help="Disable proxy for local connections")
     parser.add_argument("--verbose", action="store_true", help="Show detailed logging and debug information")
     args = parser.parse_args()
     print("Args parsed...")  # Debug print
@@ -153,15 +141,6 @@ if __name__ == "__main__":
         # Restore stderr for verbose mode
         sys.stderr = original_stderr
     
-    # Handle proxy settings
-    if args.no_proxy:
-        # print("Disabling proxy for local connections")  # Suppressed for cleaner output
-        os.environ.pop("http_proxy", None)
-        os.environ.pop("https_proxy", None)
-        os.environ.pop("HTTP_PROXY", None)
-        os.environ.pop("HTTPS_PROXY", None)
-        env_proxy = {}
-    
     # Initialize global server variables
     global fs_server, weather_server
     
@@ -175,7 +154,7 @@ if __name__ == "__main__":
             weather_server = MCPServerStdio(
                 name="Weather MCP Server",
                 client_session_timeout_seconds=300,
-                params={"command": "/home/ubuntu/Agentic-Samples/ov-agents/.venv/bin/python", "args": ["-m", "mcp_weather_server"],"env":env_proxy}
+                params={"command": "/home/ubuntu/Agentic-Samples/ov-agents/.venv/bin/python", "args": ["-m", "mcp_weather_server"]}
             )
         else:
             # print(f"Using SSE weather MCP server at: {args.mcp_server_url}")  # Suppressed
@@ -190,7 +169,6 @@ if __name__ == "__main__":
                 params={
                     "command": "/usr/bin/npx", 
                     "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], 
-                    "env": env_proxy,
                     "stderr": "pipe",  # Suppress stderr output
                     "stdout": "pipe"   # Suppress stdout output
                 }
@@ -285,16 +263,31 @@ if __name__ == "__main__":
                 exit(1)
     else:
         # Gradio Interface
-        # Disable analytics and external connections to avoid proxy issues
+        # Disable analytics and external connections 
         import os
         os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
         os.environ["GRADIO_ANALYTICS_ENABLED"] = "0"
         
         try:
+            # Find an available port
+            import socket
+            def find_free_port(start_port=7860, max_attempts=10):
+                for i in range(max_attempts):
+                    port = start_port + i
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                            s.bind(('127.0.0.1', port))
+                            return port
+                    except OSError:
+                        continue
+                raise OSError(f"Cannot find free port in range {start_port}-{start_port + max_attempts - 1}")
+            
+            available_port = find_free_port()
+            
             if not args.verbose:
                 print("🚀 Starting Gradio UI...")
                 print("🌐 Launching interface...")
-                print("📍 Access at: http://127.0.0.1:7860")
+                print(f"📍 Access at: http://127.0.0.1:{available_port}")
                 print("⚡ Ready for questions!")
             
             print("Creating Gradio interface...")  # Debug print
@@ -444,7 +437,7 @@ if __name__ == "__main__":
             
             interface.launch(
                 server_name="127.0.0.1", 
-                server_port=7860, 
+                server_port=available_port, 
                 share=False, 
                 inbrowser=False, 
                 quiet=not args.verbose  # Only show server info in verbose mode
