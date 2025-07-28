@@ -1,17 +1,16 @@
 #!/bin/bash
 
-# Weather MCP Server Startup Script with Full Paths
+# Weather MCP Server Startup Script
+# Generic script that works from any cloned location
+
+# Get the directory where this script is located
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 echo "🌤️ Starting Weather MCP Server..."
-echo "📍 Working directory: /home/ubuntu/demo3"
+echo "📍 Working directory: $SCRIPT_DIR"
 
-# Change to the correct directory
-cd /home/ubuntu/demo3
-
-# Disable proxy for local connections
-unset http_proxy
-unset https_proxy
-unset HTTP_PROXY
-unset HTTPS_PROXY
+# Change to the script's directory
+cd "$SCRIPT_DIR"
 
 echo "🔧 Starting MCP Weather Server on port 8001..."
 echo "🌐 SSE endpoint will be available at: http://localhost:8001/sse"
