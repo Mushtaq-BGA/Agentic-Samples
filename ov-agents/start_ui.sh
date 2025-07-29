@@ -1,138 +1,61 @@
 #!/bin/bash
 
-# Agentic Assistant UI Startup Script
-# Generic script that works from any cloned location
 
-# Get the directory where this script is located
+# --- CONFIG & ENV ---
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-echo "🚀 Starting Agentic Assistant UI..."
-echo "📍 Working directory: $SCRIPT_DIR"
-
-# set any environment variables needed
 export ACCUWEATHER_API_KEY='w9I2q1u7O3SAh0SmuH1xG7frTj1ACAtc'
-
-# Change to the script's directory
 cd "$SCRIPT_DIR"
 
-# Handle help option before doing anything else
-if [[ "$1" == "-h" ]] || [[ "$1" == "--help" ]]; then
-    echo ""
-    echo "🤖 Agentic Assistant UI Startup Script"
-    echo "======================================"
-    echo ""
-    echo "Usage: $0 [OPTIONS]"
-    echo ""
-    echo "OPTIONS:"
-    echo "  -h, --help          Show this help message"
-    echo "  --no-ui             Run in command line mode instead of Gradio UI"
-    echo "  --query TEXT        Query to pass to the agent (only used with --no-ui)"
-    echo "  --model TEXT        Model name to use (default: Qwen/Qwen3-8B)"
-    echo "  --base-url TEXT     Base URL for the OpenAI API (default: http://localhost:8002/v3 or http://localhost:8000/v3 with load balancer)"
-    echo "  --stream            Stream output from the agent"
-    echo "  --skip-mcp          Skip MCP server connections for testing"
-    echo "  --test-mode         Test mode - don't make actual API calls"
-    echo "  --verbose           Show detailed logging and debug information"
-    echo "  --docker-numa       (Infrastructure only) Setup NUMA-aware Docker deployment and load balancer, do not start UI"
-    echo "  --cleanup           Stop all model server and load balancer containers, remove logs and cleanup volumes"
-    echo ""
-    echo "EXAMPLES:"
-    echo "  $0                                    # Start Gradio UI (default)"
-    echo "  $0 --no-ui --query \"Hello\"           # Run single query in CLI mode"
-    echo "  $0 --verbose                         # Start UI with verbose logging"
-    echo "  $0 --streamlit                       # Start Streamlit UI instead"
-    echo "  $0 --docker-numa                     # Setup NUMA-aware Docker and load balancer only (no UI)"
-    echo "  $0 --cleanup                         # Stop all containers and cleanup logs/volumes"
-    echo ""
-    echo "FEATURES:"
-    echo "  🌤️  Weather data via AccuWeather API"
-    echo "  🗄️  PostgreSQL database operations"
-    echo "  📁  File system access (/tmp directory)"
-    echo "  💬  Interactive chat interface"
-    echo "  🔄  Real-time streaming responses"
-    echo ""
-    echo "REQUIREMENTS:"
-    echo "  - Docker (for OpenVINO Model Server)"
-    echo "  - Node.js (for MCP file system server)"
-    echo "  - Python virtual environment (.venv)"
-    echo ""
+# --- HELP ---
+if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    cat <<EOF
+🤖 Agentic Assistant UI Startup Script
+======================================
+Usage: $0 [OPTIONS]
+  -h, --help          Show this help message
+  --no-ui             Run in command line mode instead of Gradio UI
+  --query TEXT        Query to pass to the agent (only used with --no-ui)
+  --model TEXT        Model name to use (default: Qwen/Qwen3-8B)
+  --base-url TEXT     Base URL for the OpenAI API
+  --stream            Stream output from the agent
+  --enable-mcp        Enable all MCP server connections (default: skipped)
+  --enable-weather-mcp    Enable Weather MCP server only
+  --enable-fs-mcp        Enable Filesystem MCP server only
+  --enable-postgres-mcp  Enable PostgreSQL MCP server only
+  --test-mode         Test mode - don't make actual API calls
+  --verbose           Show detailed logging and debug information
+  --docker-numa       Setup NUMA-aware Docker deployment and load balancer, do not start UI
+  --cleanup           Stop all model server and load balancer containers, kill weather MCP npx
+EOF
     exit 0
 fi
 
-# Check if virtual environment exists
+
+# --- PYTHON ENV ---
 if [ ! -d "$SCRIPT_DIR/.venv" ]; then
-    echo "❌ Virtual environment not found at $SCRIPT_DIR/.venv"
-    echo "Please create the virtual environment first using: uv venv"
+    echo "❌ Virtual environment not found. Please create it with: uv venv"
     exit 1
 fi
-
-# Activate virtual environment
-echo "🔧 Activating virtual environment..."
 source "$SCRIPT_DIR/.venv/bin/activate"
-
-# Check if activation was successful
 if [ "$VIRTUAL_ENV" != "$SCRIPT_DIR/.venv" ]; then
     echo "❌ Failed to activate virtual environment"
     exit 1
 fi
-
-echo "✅ Virtual environment activated: $VIRTUAL_ENV"
-
-# Check and install requirements
-echo "📦 Checking and installing requirements..."
+echo "✅ Python venv activated"
 if [ -f "$SCRIPT_DIR/pyproject.toml" ]; then
-    echo "🔧 Installing dependencies using uv sync..."
-    uv sync
-    if [ $? -ne 0 ]; then
-        echo "❌ Failed to install dependencies with uv sync"
-        echo "💡 Trying with pip install..."
-        if [ -f "$SCRIPT_DIR/requirements.txt" ]; then
-            pip install -r "$SCRIPT_DIR/requirements.txt"
-        else
-            echo "❌ No requirements.txt found for pip fallback"
-            exit 1
-        fi
-    fi
+    uv sync || pip install -r "$SCRIPT_DIR/requirements.txt"
 elif [ -f "$SCRIPT_DIR/requirements.txt" ]; then
-    echo "🔧 Installing dependencies using pip..."
     pip install -r "$SCRIPT_DIR/requirements.txt"
-    if [ $? -ne 0 ]; then
-        echo "❌ Failed to install requirements"
-        exit 1
-    fi
-else
-    echo "⚠️ No pyproject.toml or requirements.txt found. Proceeding without installing dependencies..."
 fi
+echo "✅ Dependencies ready"
 
-echo "✅ Dependencies check completed"
 
-# Check and setup model
-echo "🤖 Checking and setting up model..."
+# --- MODEL SETUP ---
 if [ ! -d "$SCRIPT_DIR/models" ] || [ ! -f "$SCRIPT_DIR/models/config.json" ]; then
-    echo "🔧 Setting up model infrastructure..."
-    
-    # Download export model script
-    echo "📥 Downloading model export script..."
-    curl -fsSL https://raw.githubusercontent.com/openvinotoolkit/model_server/refs/heads/releases/2025/2/demos/common/export_models/export_model.py -o export_model.py
-    if [ $? -ne 0 ]; then
-        echo "❌ Failed to download export model script"
-        exit 1
-    fi
-    
-    # Install model export requirements
-    echo "📦 Installing model export requirements..."
-    uv pip install --index-strategy unsafe-best-match -r https://raw.githubusercontent.com/openvinotoolkit/model_server/refs/heads/releases/2025/2/demos/common/export_models/requirements.txt
-    if [ $? -ne 0 ]; then
-        echo "❌ Failed to install model export requirements"
-        exit 1
-    fi
-    
-    # Create models directory
-    echo "📁 Creating models directory..."
+    echo "🔧 Setting up model..."
+    curl -fsSL https://raw.githubusercontent.com/openvinotoolkit/model_server/refs/heads/releases/2025/2/demos/common/export_models/export_model.py -o export_model.py || exit 1
+    uv pip install --index-strategy unsafe-best-match -r https://raw.githubusercontent.com/openvinotoolkit/model_server/refs/heads/releases/2025/2/demos/common/export_models/requirements.txt || exit 1
     mkdir -p models
-    
-    # Export the model
-    echo "🔄 Exporting Qwen3-8B model (this may take a while)..."
     "$SCRIPT_DIR/.venv/bin/python" export_model.py text_generation \
         --source_model Qwen/Qwen3-8B \
         --weight-format int8 \
@@ -140,473 +63,282 @@ if [ ! -d "$SCRIPT_DIR/models" ] || [ ! -f "$SCRIPT_DIR/models/config.json" ]; t
         --model_repository_path models \
         --tools_model_type qwen3 \
         --overwrite_models \
-        --enable_prefix_caching
-    
-    if [ $? -ne 0 ]; then
-        echo "❌ Failed to export model"
-        exit 1
-    fi
-    
-    echo "✅ Model export completed"
+        --enable_prefix_caching || exit 1
+    echo "✅ Model exported"
 else
-    echo "✅ Model already exists, skipping setup"
+    echo "✅ Model already exists"
 fi
 
-# Function to setup Nginx load balancer
+
+# --- FUNCTIONS ---
 setup_nginx_load_balancer() {
     local num_servers=$1
-    echo "🔧 Setting up Nginx load balancer for $num_servers model servers..."
-    
-    # Create nginx configuration directory
     mkdir -p "$SCRIPT_DIR/nginx_config"
-    
-    # Generate nginx configuration
-    cat > "$SCRIPT_DIR/nginx_config/nginx.conf" << EOF
+    cat > "$SCRIPT_DIR/nginx_config/nginx.conf" <<EOF
+worker_processes auto;
+worker_rlimit_nofile 65535;
 events {
-    worker_connections 4096;
+    worker_connections 16384;
 }
-
 http {
     upstream model_servers {
         least_conn;
-        keepalive 32;
+        keepalive 128;
 EOF
-    
-    # Add upstream servers
     for i in $(seq 0 $((num_servers-1))); do
         PORT=$((8002 + i))
-        echo "        server host.docker.internal:$PORT;" >> "$SCRIPT_DIR/nginx_config/nginx.conf"
+        echo "        server localhost:$PORT;" >> "$SCRIPT_DIR/nginx_config/nginx.conf"
     done
-    
-    # Complete nginx configuration
-    cat >> "$SCRIPT_DIR/nginx_config/nginx.conf" << EOF
+    cat >> "$SCRIPT_DIR/nginx_config/nginx.conf" <<EOF
     }
-    
-    # Health check configuration
-    upstream health_check {
-EOF
-    
-    # Add health check servers
-    for i in $(seq 0 $((num_servers-1))); do
-        PORT=$((8002 + i))
-        echo "        server host.docker.internal:$PORT;" >> "$SCRIPT_DIR/nginx_config/nginx.conf"
-    done
-    
-    cat >> "$SCRIPT_DIR/nginx_config/nginx.conf" << EOF
-    }
-    
     server {
-        listen 8000;  # Load balancer port
-        
-        # Health check endpoint
-        location /health {
-            proxy_pass http://health_check/v1/models;
-            proxy_set_header Host $host;
-            proxy_set_header X-Real-IP $remote_addr;
-            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_connect_timeout 2s;
-            proxy_send_timeout 2s;
-            proxy_read_timeout 2s;
-        }
-        
-        # Main API endpoint
+        listen 8000;
+        tcp_nopush on;
+        tcp_nodelay on;
         location / {
             proxy_pass http://model_servers;
-            proxy_set_header Host $host;
-            proxy_set_header X-Real-IP $remote_addr;
-            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
-            
-            proxy_connect_timeout 10s;
-            proxy_send_timeout 60s;
-            proxy_read_timeout 60s;
-            
+            proxy_set_header Host \$host;
+            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto \$scheme;
+            proxy_connect_timeout 300s;
+            proxy_send_timeout 300s;
+            proxy_read_timeout 300s;
             proxy_http_version 1.1;
             proxy_set_header Connection "";
-            
-            proxy_buffering off;
+            proxy_buffer_size 128k;
+            proxy_buffers 8 256k;
+            proxy_busy_buffers_size 256k;
+            proxy_buffering on;
             proxy_cache off;
         }
-        
-        # Status endpoint
-        location /nginx_status {
-            stub_status on;
-            access_log off;
-        }
+        location /nginx_status { stub_status on; access_log off; }
     }
-    
     access_log /var/log/nginx/access.log;
     error_log /var/log/nginx/error.log;
 }
 EOF
-    
-    echo "📄 Generated Nginx configuration for $num_servers servers"
-    
-    # Stop existing load balancer if running
-    if docker ps | grep -q "nginx_lb"; then
-        echo "🛑 Stopping existing Nginx load balancer..."
-        docker stop nginx_lb 2>/dev/null || true
-    fi
-    
-    # Start Nginx load balancer
-    echo "🚀 Starting Nginx load balancer on port 8000..."
+    if docker ps | grep -q "nginx_lb"; then docker stop nginx_lb 2>/dev/null; fi
     docker run -d --rm --name nginx_lb \
-        --add-host=host.docker.internal:host-gateway \
-        -p 8000:8000 \
+        --network host \
         -v "$SCRIPT_DIR/nginx_config/nginx.conf:/etc/nginx/nginx.conf:ro" \
         nginx:alpine
-    
-    if [ $? -eq 0 ]; then
-        echo "✅ Nginx load balancer started successfully"
-        echo "⚖️  Load balancer available at: http://localhost:8000"
-        echo "🔍 Health check endpoint: http://localhost:8000/health"
-        echo "📊 Nginx status: http://localhost:8000/nginx_status"
-        
-        # Wait a moment and test the load balancer
-        sleep 3
-        echo "🧪 Testing load balancer connectivity..."
-        if curl -s -f "http://localhost:8000/health" > /dev/null 2>&1; then
-            echo "✅ Load balancer health check passed"
-        else
-            echo "⚠️  Load balancer health check failed (servers may still be initializing)"
-        fi
-    else
-        echo "❌ Failed to start Nginx load balancer"
-        return 1
-    fi
+    sleep 3
+    sleep 3
+    curl -s -f "http://localhost:8000/nginx_status" > /dev/null && echo "✅ Nginx HTTP load balancer ready on port 8000" || echo "⚠️  Load balancer health check failed"
 }
 
-# Check if Docker is running and start model server
-echo "🐳 Checking Docker and starting model server..."
-if command -v docker &> /dev/null; then
-    if docker info &> /dev/null; then
-        # Detect NUMA nodes
-        echo "🔍 Detecting NUMA topology..."
-        NUMA_NODES=$(lscpu | grep "NUMA node(s):" | awk '{print $3}')
-        if [ -z "$NUMA_NODES" ] || [ "$NUMA_NODES" -eq 0 ]; then
-            echo "⚠️  No NUMA nodes detected, using single instance"
-            NUMA_NODES=1
-        else
-            echo "✅ Detected $NUMA_NODES NUMA node(s)"
+
+# --- DOCKER & MODEL SERVER ---
+if ! command -v docker &> /dev/null; then
+    echo "❌ Docker not found. Please install Docker."
+    exit 1
+fi
+if ! docker info &> /dev/null; then
+    echo "❌ Docker is installed but not running. Please start Docker service."
+    exit 1
+fi
+NUMA_NODES=$(lscpu | grep "NUMA node(s):" | awk '{print $3}')
+[ -z "$NUMA_NODES" ] || [ "$NUMA_NODES" -eq 0 ] && NUMA_NODES=1
+RUNNING_SERVERS=$(docker ps | grep "openvino/model_server.*800[2-9]" | wc -l)
+if [ "$RUNNING_SERVERS" -lt "$NUMA_NODES" ]; then
+    for i in $(seq 0 $((NUMA_NODES-1))); do
+        PORT=$((8002 + i))
+        CONTAINER_NAME="ovms_qwen3_numa${i}"
+        NODE_CPUS="$(lscpu | grep "NUMA node$i CPU(s):" | awk -F: '{print $2}' | tr -d ' ')"
+        if ! docker ps | grep -q "$CONTAINER_NAME"; then
+            docker run -d --rm --name "$CONTAINER_NAME" \
+                ${NODE_CPUS:+--cpuset-cpus="$NODE_CPUS"} \
+                --network host \
+                --ulimit nofile=65535:65535 \
+                -v "$(pwd)/models:/models:ro" \
+                openvino/model_server:2025.2.1 \
+                --rest_port "$PORT" \
+                --model_path /models/Qwen/Qwen3-8B \
+                --model_name Qwen/Qwen3-8B \
+                --rest_workers 200
         fi
-        
-        # Check if model servers are already running
-        RUNNING_SERVERS=$(docker ps | grep "openvino/model_server.*800[2-9]" | wc -l)
-        
-        if [ "$RUNNING_SERVERS" -lt "$NUMA_NODES" ]; then
-            # Check if all required containers are already running
-            ALL_RUNNING=true
-            for i in $(seq 0 $((NUMA_NODES-1))); do
-                CONTAINER_NAME="ovms_qwen3_numa${i}"
-                if ! docker ps | grep -q "$CONTAINER_NAME"; then
-                    ALL_RUNNING=false
-                    break
-                fi
-            done
-            if $ALL_RUNNING; then
-                echo "✅ All $NUMA_NODES model server containers are already running. Skipping launch."
+    done
+    # Wait for servers to initialize
+    for i in $(seq 0 $((NUMA_NODES-1))); do
+        PORT=$((8002 + i))
+        for attempt in {1..15}; do
+            if curl -s -f "http://localhost:$PORT/v1/config" | grep -q '"state": "AVAILABLE"'; then
+                echo "✅ Model server on port $PORT is AVAILABLE."
+                break
             else
-                echo "🚀 Starting $NUMA_NODES OpenVINO Model Server instance(s)..."
-                # Stop any existing servers first
-                if [ "$RUNNING_SERVERS" -gt 0 ]; then
-                    echo "🛑 Stopping existing model servers..."
-                    docker ps | grep "ovms_qwen3" | awk '{print $1}' | xargs -r docker stop
-                fi
-                # Start model servers for each NUMA node
-                for i in $(seq 0 $((NUMA_NODES-1))); do
-                    PORT=$((8002 + i))
-                    CONTAINER_NAME="ovms_qwen3_numa${i}"
-                    echo "🚀 Starting model server on NUMA node $i (port $PORT)..."
-                    NODE_CPUS="$(lscpu | grep "NUMA node$i CPU(s):" | awk -F: '{print $2}' | tr -d ' ')"
-                    THREADS=$(echo $NODE_CPUS | tr ',' '\n' | wc -l)
-                    if [ "$NUMA_NODES" -gt 1 ]; then
-                        docker run -d --rm --name "$CONTAINER_NAME" \
-                            --cpuset-cpus="$NODE_CPUS" \
-                            --network host \
-                            -v "$(pwd)/models:/models:ro" \
-                            openvino/model_server:2025.2.1 \
-                            --rest_port "$PORT" \
-                            --model_path /models/Qwen/Qwen3-8B \
-                            --model_name Qwen/Qwen3-8B
-                    else
-                        docker run -d --rm --name "$CONTAINER_NAME" \
-                            --network host \
-                            -v "$(pwd)/models:/models:ro" \
-                            openvino/model_server:2025.2.1 \
-                            --rest_port "$PORT" \
-                            --model_path /models/Qwen/Qwen3-8B \
-                            --model_name Qwen/Qwen3-8B
-                    fi
-                    if [ $? -eq 0 ]; then
-                        echo "✅ Model server started on NUMA node $i (port $PORT)"
-                    else
-                        echo "❌ Failed to start model server on NUMA node $i (port $PORT)"
-                        # Print docker logs for the failed container (if it exists)
-                        FAILED_ID=$(docker ps -a --filter "name=$CONTAINER_NAME" --format "{{.ID}}")
-                        if [ -n "$FAILED_ID" ]; then
-                            echo "--- Docker logs for $CONTAINER_NAME ---"
-                            docker logs "$FAILED_ID" 2>&1 | tee /dev/tty
-                            echo "--- Container inspect ---"
-                            docker inspect "$FAILED_ID" 2>&1 | tee /dev/tty
-                        else
-                            echo "No container found for $CONTAINER_NAME. Check Docker image and resources."
-                        fi
-                        exit 1
-                    fi
-                done
-                # Wait for servers to initialize
-                echo "⏳ Waiting for model servers to initialize..."
-                # Wait for each model server to respond
-                for i in $(seq 0 $((NUMA_NODES-1))); do
-                    PORT=$((8002 + i))
-                    for attempt in {1..15}; do
-                        if curl -s -f "http://localhost:$PORT/v1/config" | grep -q '"state": "AVAILABLE"'; then
-                            echo "✅ Model server on port $PORT is AVAILABLE."
-                            break
-                        else
-                            sleep 1
-                        fi
-                    done
-                done
+                sleep 1
             fi
-            
-            # Verify all servers are running
-            FINAL_COUNT=$(docker ps | grep "ovms_qwen3_numa" | wc -l)
-            if [ "$FINAL_COUNT" -eq "$NUMA_NODES" ]; then
-                echo "✅ All $NUMA_NODES model server(s) are running successfully"
-                echo "🌐 Primary server available at: http://localhost:8002"
-                if [ "$NUMA_NODES" -gt 1 ]; then
-                    echo "🌐 Additional servers at ports: 8003-$((8001 + NUMA_NODES))"
-                    
-                    # Setup Nginx load balancer for multiple instances
-                    echo "⚖️  Setting up Nginx load balancer..."
-                    setup_nginx_load_balancer "$NUMA_NODES"
-                fi
-            else
-                echo "❌ Some model servers failed to start properly"
-                exit 1
-            fi
-        else
-            echo "✅ Model server(s) already running ($RUNNING_SERVERS instance(s))"
-            # Show running servers
-            echo "📋 Running model servers:"
-            docker ps | grep "ovms_qwen3" | awk '{print "   - " $NF " on port " $1}' | sed 's/.*://g' | sed 's/->.*//g'
-            
-            # Setup load balancer if multiple servers are running
-            if [ "$RUNNING_SERVERS" -gt 1 ]; then
-                echo "⚖️  Checking Nginx load balancer..."
-                if ! docker ps | grep -q "nginx_lb"; then
-                    setup_nginx_load_balancer "$RUNNING_SERVERS"
-                else
-                    echo "✅ Nginx load balancer already running"
-                fi
-            fi
-        fi
-    else
-        echo "❌ Docker is installed but not running. Please start Docker service."
-        exit 1
-    fi
+        done
+    done
+fi
+FINAL_COUNT=$(docker ps | grep "ovms_qwen3_numa" | wc -l)
+if [ "$FINAL_COUNT" -eq "$NUMA_NODES" ]; then
+    echo "✅ All $NUMA_NODES model server(s) running"
+    [ "$NUMA_NODES" -gt 1 ] && setup_nginx_load_balancer "$NUMA_NODES"
 else
-    echo "❌ Docker not found. Please install Docker to run the model server."
+    echo "❌ Some model servers failed to start"
     exit 1
 fi
 
-# Check and install Node.js if needed
-echo "🔍 Checking for Node.js..."
+
+# --- NODE.JS ---
 if ! command -v node &> /dev/null || ! command -v npm &> /dev/null; then
-    echo "❌ Node.js not found. Installing Node.js..."
-    
-    # Check if we're on Ubuntu/Debian
     if command -v apt-get &> /dev/null; then
-        echo "🔧 Installing Node.js via NodeSource repository..."
-        curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
-        sudo apt-get install -y nodejs
-    # Check if we're on CentOS/RHEL/Fedora
+        curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash - && sudo apt-get install -y nodejs
     elif command -v yum &> /dev/null; then
-        echo "🔧 Installing Node.js via NodeSource repository..."
-        curl -fsSL https://rpm.nodesource.com/setup_lts.x | sudo bash -
-        sudo yum install -y nodejs
-    # Check if we're on Alpine
+        curl -fsSL https://rpm.nodesource.com/setup_lts.x | sudo bash - && sudo yum install -y nodejs
     elif command -v apk &> /dev/null; then
-        echo "🔧 Installing Node.js via apk..."
         sudo apk add --update nodejs npm
     else
-        echo "❌ Unsupported package manager. Please install Node.js manually."
-        echo "💡 Visit: https://nodejs.org/en/download/"
+        echo "❌ Please install Node.js manually."
         exit 1
     fi
-    
-    # Verify installation
-    if command -v node &> /dev/null && command -v npm &> /dev/null; then
-        echo "✅ Node.js successfully installed"
-        echo "📦 Node.js version: $(node --version)"
-        echo "📦 npm version: $(npm --version)"
-    else
-        echo "❌ Failed to install Node.js"
-        exit 1
-    fi
-else
-    echo "✅ Node.js already installed"
-    echo "📦 Node.js version: $(node --version)"
-    echo "📦 npm version: $(npm --version)"
 fi
 
-# Check if main.py exists
+
+# --- MAIN APP ---
 if [ ! -f "$SCRIPT_DIR/main.py" ]; then
-    echo "❌ main.py not found at $SCRIPT_DIR/main.py"
+    echo "❌ main.py not found."
     exit 1
 fi
-
-# Start the application with full path to Python
 echo "🚀 Starting Agentic Assistant..."
 
 
-# Parse infrastructure-only flags and remove them from UI args
+
+# --- ARGUMENT PARSING ---
 INFRA_ONLY_FLAGS=(--docker-numa --cleanup)
+MCP_FLAGS=(--enable-mcp --enable-fs-mcp --enable-postgres-mcp --enable-weather-mcp)
 UI_ARGS=()
 RUN_DOCKER_NUMA=false
 RUN_CLEANUP=false
+ENABLE_MCP=false
+ENABLE_WEATHER_MCP=false
+ENABLE_FS_MCP=false
+ENABLE_POSTGRES_MCP=false
 for arg in "$@"; do
-    skip=false
-    for infra_flag in "${INFRA_ONLY_FLAGS[@]}"; do
-        if [[ "$arg" == "$infra_flag" ]]; then
-            if [[ "$arg" == "--docker-numa" ]]; then
-                RUN_DOCKER_NUMA=true
-            fi
-            if [[ "$arg" == "--cleanup" ]]; then
-                RUN_CLEANUP=true
-            fi
-            skip=true
-            break
-        fi
-    done
-    if ! $skip; then
-        UI_ARGS+=("$arg")
-    fi
+    case "$arg" in
+        --docker-numa) RUN_DOCKER_NUMA=true ;;
+        --cleanup) RUN_CLEANUP=true ;;
+        --enable-mcp) ENABLE_MCP=true ; UI_ARGS+=("$arg") ;;
+        --enable-weather-mcp) ENABLE_WEATHER_MCP=true ; UI_ARGS+=("$arg") ;;
+        --enable-fs-mcp) ENABLE_FS_MCP=true ; UI_ARGS+=("$arg") ;;
+        --enable-postgres-mcp) ENABLE_POSTGRES_MCP=true ; UI_ARGS+=("$arg") ;;
+        *) UI_ARGS+=("$arg") ;;
+    esac
 done
 
-# If --cleanup is set, stop all containers and cleanup logs/volumes, then exit
+
+# --- CLEANUP ---
 if $RUN_CLEANUP; then
-    echo "🧹 Stopping all model server and load balancer containers..."
-    MODEL_CONTAINERS=$(docker ps --format '{{.Names}}' | grep '^ovms_qwen3_numa')
-    LB_CONTAINERS=$(docker ps --format '{{.Names}}' | grep '^nginx_lb')
-    if [ -n "$MODEL_CONTAINERS" ]; then
-        echo "$MODEL_CONTAINERS" | xargs -r docker stop
-    else
-        echo "No model server containers running."
-    fi
-    if [ -n "$LB_CONTAINERS" ]; then
-        echo "$LB_CONTAINERS" | xargs -r docker stop
-    else
-        echo "No load balancer containers running."
-    fi
-    echo "🧹 Removing nginx logs and config..."
-    rm -rf "$SCRIPT_DIR/nginx_config" "$SCRIPT_DIR/models/logs" "$SCRIPT_DIR/models"/*/logs 2>/dev/null
+    echo "🧹 Stopping model server and load balancer containers..."
+    docker ps --format '{{.Names}}' | grep '^ovms_qwen3_numa' | xargs -r docker stop
+    docker ps --format '{{.Names}}' | grep '^nginx_lb' | xargs -r docker stop
+    WEATHER_MCP_PIDS=$(ps aux | grep 'npx.*weather-mcp' | grep -v grep | awk '{print $2}')
+    [ -n "$WEATHER_MCP_PIDS" ] && kill $WEATHER_MCP_PIDS
     echo "✅ Cleanup complete."
     exit 0
 fi
 
-# If --docker-numa is set, run infrastructure setup and exit
+
+# --- INFRA ONLY ---
 if $RUN_DOCKER_NUMA; then
-    echo "🔧 Running NUMA-aware Docker deployment and load balancer setup..."
-    # This triggers the Docker/NUMA/load balancer logic above (already in script)
-    # Just exit after infrastructure setup, do not start UI
-    # (All setup is already performed above)
+    echo "🔧 NUMA-aware Docker deployment and load balancer setup done."
     exit 0
 fi
 
-# Determine the best base URL based on running servers
 
-# Always use load balancer endpoint if available and multiple servers running
+# --- BASE URL LOGIC ---
 RUNNING_LB=$(docker ps | grep "nginx_lb" | wc -l)
 RUNNING_SERVERS=$(docker ps | grep "ovms_qwen3" | wc -l)
-DEFAULT_BASE_URL="http://localhost:8002/v3"
+DEFAULT_BASE_URL="http://localhost:8000/v3"
 if [ "$RUNNING_LB" -gt 0 ] && [ "$RUNNING_SERVERS" -gt 1 ]; then
-    DEFAULT_BASE_URL="http://localhost:8000/v3"
     echo "⚖️  Using load balancer endpoint: $DEFAULT_BASE_URL"
-    echo "🔄 Load balancing across $RUNNING_SERVERS model servers"
-    # Check if user explicitly set --base-url to a direct endpoint
-    USER_BASE_URL=""
-    for arg in "${UI_ARGS[@]}"; do
-        if [[ "$arg" == "--base-url" ]]; then
-            NEXT_IS_URL=true
-        elif [[ "$NEXT_IS_URL" == "true" ]]; then
-            USER_BASE_URL="$arg"
-            break
-        fi
-    done
-    if [[ "$USER_BASE_URL" =~ ^http://localhost:8002 ]]; then
-        echo "⚠️  WARNING: Multiple model servers are running and load balancer is available. For best performance, use --base-url $DEFAULT_BASE_URL"
-    fi
 fi
 
-# Check if user wants Streamlit UI
 
+# --- UI LAUNCH ---
 if [[ "${UI_ARGS[*]}" == *"--streamlit"* ]]; then
-    echo "🌐 Starting Streamlit UI..."
-    echo "🌐 Will be available at: http://127.0.0.1:8501"
-    echo "💡 Use Ctrl+C to stop the server"
-    echo ""
-    # Remove --streamlit from arguments and add base-url if not specified
-    ARGS=$(printf "%s " "${UI_ARGS[@]}" | sed 's/--streamlit//g')
-    if [[ "$ARGS" != *"--base-url"* ]]; then
-        ARGS="$ARGS --base-url $DEFAULT_BASE_URL"
+    # --- MCP Server Management ---
+    # PostgreSQL MCP
+    if $ENABLE_MCP || $ENABLE_POSTGRES_MCP; then
+        if ! command -v psql &> /dev/null; then echo "❌ psql not found"; exit 1; fi
+        PG_CONN_STRING="postgresql://postgres:postgres123@127.0.0.1:5432/postgres"
+        psql "$PG_CONN_STRING" -c '\q' &>/dev/null || { echo "❌ Unable to connect to PostgreSQL"; exit 1; }
+        "$SCRIPT_DIR/start_postgres_server.sh" & sleep 2
     fi
-    "$SCRIPT_DIR/.venv/bin/python" -m streamlit run "$SCRIPT_DIR/streamlit_app.py" --server.port 8501 --server.address 127.0.0.1 -- $ARGS
+    # --- Argument Filtering ---
+    ARGS=()
+    MCP_FLAG_SET=()
+    for arg in "${UI_ARGS[@]}"; do
+        [[ "$arg" == "--streamlit" ]] && continue
+        case "$arg" in
+            --enable-mcp|--enable-weather-mcp|--enable-fs-mcp|--enable-postgres-mcp)
+                [[ ! " ${MCP_FLAG_SET[*]} " =~ " $arg " ]] && MCP_FLAG_SET+=("$arg") && ARGS+=("$arg")
+                ;;
+            *) ARGS+=("$arg") ;;
+        esac
+    done
+    [[ ! "${ARGS[*]}" =~ "--base-url" ]] && ARGS+=("--base-url" "$DEFAULT_BASE_URL")
+    $ENABLE_MCP && [[ ! "${ARGS[*]}" =~ "--enable-mcp" ]] && ARGS+=("--enable-mcp")
+    # $ENABLE_WEATHER_MCP && [[ ! "${ARGS[*]}" =~ "--enable-weather-mcp" ]] && ARGS+=("--enable-weather-mcp")
+    $ENABLE_FS_MCP && [[ ! "${ARGS[*]}" =~ "--enable-fs-mcp" ]] && ARGS+=("--enable-fs-mcp")
+    $ENABLE_POSTGRES_MCP && [[ ! "${ARGS[*]}" =~ "--enable-postgres-mcp" ]] && ARGS+=("--enable-postgres-mcp")
+    if ! $ENABLE_MCP && ! $ENABLE_FS_MCP && ! $ENABLE_POSTGRES_MCP; then ARGS+=("--skip-mcp"); fi
+    # If no MCP enabled, skip MCP
+    # --- Health Checks ---
+    echo "\n🔎 Backend diagnostics before launching Streamlit UI:"
+    echo "Checking model server status (http://localhost:8002/v1/config)..."
+    MODEL_STATUS=$(curl -s -f "http://localhost:8002/v1/config")
+    if echo "$MODEL_STATUS" | grep -q '"state": "AVAILABLE"'; then
+        echo "✅ Model server reports model AVAILABLE."
+    else
+        echo "❌ Model server is NOT AVAILABLE!"
+        echo "--- Model server /v1/config response ---"
+        echo "$MODEL_STATUS"
+    fi
+    if [ "$RUNNING_LB" -gt 0 ] && [ "$RUNNING_SERVERS" -gt 1 ]; then
+        echo "Checking load balancer (http://localhost:8000/health)..."
+        curl -s -f "http://localhost:8000/health" > /dev/null && echo "✅ Load balancer health endpoint is responding." || {
+            echo "❌ Load balancer health endpoint is NOT responding!";
+        }
+    fi
+    # --- Launch UI ---
+    echo "Running: $SCRIPT_DIR/.venv/bin/python -m streamlit run $SCRIPT_DIR/streamlit_app.py --server.port 8501 --server.address 127.0.0.1 -- ${ARGS[*]}"
+    "$SCRIPT_DIR/.venv/bin/python" -m streamlit run "$SCRIPT_DIR/streamlit_app.py" --server.port 8501 --server.address 127.0.0.1 -- "${ARGS[@]}"
 else
-    echo "🌐 Starting Gradio UI..."
-    echo "🌐 Will be available at: http://127.0.0.1:7860"
-    echo "💡 Use Ctrl+C to stop the server"
-    echo ""
-    # Always use load balancer endpoint if available and multiple servers running
-    if [ "$RUNNING_LB" -gt 0 ] && [ "$RUNNING_SERVERS" -gt 1 ]; then
-        # Remove any user-supplied --base-url pointing to direct endpoint
-        NEW_UI_ARGS=()
-        SKIP_NEXT=false
-        for ((i=0; i<${#UI_ARGS[@]}; i++)); do
-            if [[ "${UI_ARGS[$i]}" == "--base-url" ]]; then
-                NEXT_IS_URL=true
-                if [[ "${UI_ARGS[$((i+1))]}" =~ ^http://localhost:8002 ]]; then
-                    SKIP_NEXT=true
-                fi
-            elif [[ "$NEXT_IS_URL" == "true" ]]; then
-                NEXT_IS_URL=false
-                if $SKIP_NEXT; then
-                    SKIP_NEXT=false
-                    continue
-                fi
-            fi
-            NEW_UI_ARGS+=("${UI_ARGS[$i]}")
-        done
-        UI_ARGS=("${NEW_UI_ARGS[@]}")
-        # Add load balancer endpoint if not present
-        if [[ "${UI_ARGS[*]}" != *"--base-url"* ]]; then
-            UI_ARGS+=("--base-url" "$DEFAULT_BASE_URL")
-        fi
+    # --- Argument Filtering ---
+    # Only pass supported flags to main.py
+    [[ ! "${UI_ARGS[*]}" =~ "--base-url" ]] && UI_ARGS+=("--base-url" "$DEFAULT_BASE_URL")
+    NEW_UI_ARGS=()
+    for arg in "${UI_ARGS[@]}"; do
+        case "$arg" in
+            --enable-mcp) NEW_UI_ARGS+=("$arg") ;;
+            --enable-weather-mcp) : ;; # skip unsupported flag
+            --enable-fs-mcp|--enable-postgres-mcp) : ;;
+            *) NEW_UI_ARGS+=("$arg") ;;
+        esac
+    done
+    UI_ARGS=("${NEW_UI_ARGS[@]}")
+    $ENABLE_MCP && [[ ! "${UI_ARGS[*]}" =~ "--enable-mcp" ]] && UI_ARGS+=("--enable-mcp")
+    # --- Health Checks ---
+    echo "\n🔎 Backend diagnostics before launching Gradio UI:"
+    echo "Checking model server status (http://localhost:8002/v1/config)..."
+    MODEL_STATUS=$(curl -s -f "http://localhost:8002/v1/config")
+    if echo "$MODEL_STATUS" | grep -q '"state": "AVAILABLE"'; then
+        echo "✅ Model server reports model AVAILABLE."
     else
-        # Add direct endpoint if not present
-        if [[ "${UI_ARGS[*]}" != *"--base-url"* ]]; then
-            UI_ARGS+=("--base-url" "$DEFAULT_BASE_URL")
-        fi
+        echo "❌ Model server is NOT AVAILABLE!"
+        echo "--- Model server /v1/config response ---"
+        echo "$MODEL_STATUS"
     fi
-    # Run the application with all arguments passed through
+    if [ "$RUNNING_LB" -gt 0 ] && [ "$RUNNING_SERVERS" -gt 1 ]; then
+        echo "Checking load balancer (http://localhost:8000/health)..."
+        curl -s -f "http://localhost:8000/health" > /dev/null && echo "✅ Load balancer health endpoint is responding." || {
+            echo "❌ Load balancer health endpoint is NOT responding!";
+        }
+    fi
+    # --- Launch Backend ---
+    echo "Running: $SCRIPT_DIR/.venv/bin/python $SCRIPT_DIR/main.py ${UI_ARGS[*]}"
     "$SCRIPT_DIR/.venv/bin/python" "$SCRIPT_DIR/main.py" "${UI_ARGS[@]}"
-
-    # --- Automatic Health Checks ---
-    echo "\n🔎 Checking backend health..."
-    # Check model server
-    if curl -s -f "http://localhost:8002/v3" > /dev/null; then
-        echo "✅ Model server on port 8002 is responding."
-    else
-        echo "❌ Model server on port 8002 is NOT responding!"
-    fi
-
-    # Check load balancer if expected
-    if [ "$RUNNING_LB" -gt 0 ] && [ "$RUNNING_SERVERS" -gt 1 ]; then
-        if curl -s -f "http://localhost:8000/health" > /dev/null; then
-            echo "✅ Load balancer health endpoint is responding."
-        else
-            echo "❌ Load balancer health endpoint is NOT responding!"
-        fi
-    fi
 fi
