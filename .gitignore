@@ -1,2 +1,5 @@
 ov-agents/models/
 ovms_image_generation/.gradio/
+models/
+models/
+ovagent1/models
