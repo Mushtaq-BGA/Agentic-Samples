@@ -1,17 +1,17 @@
 from __future__ import annotations
-
+import socket
 import asyncio
 import os
 import platform
 from typing import List
+import argparse
+import sys
 
 from openai import AsyncOpenAI
+from openai.types.responses import ResponseTextDeltaEvent
 from agents import Agent, Runner, RunConfig
 from agents.mcp import MCPServerSse, MCPServerStdio
 from agents.model_settings import ModelSettings
-import argparse
-
-from openai.types.responses import ResponseTextDeltaEvent
 from agents import (
     Agent,
     Model,
@@ -21,6 +21,40 @@ from agents import (
     Runner,
     ItemHelpers,
 )
+
+# Utility function to check if a server is running on a given host and port
+def check_server(host, port, timeout=2):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+# Check all model servers before running agent
+def check_all_model_servers():
+    servers = {
+        "llama": ("localhost", 8000),
+        "qwen": ("localhost", 8002),
+        "phi4": ("localhost", 8003),
+    }
+    not_running = []
+    for name, (host, port) in servers.items():
+        if not check_server(host, port):
+            not_running.append(f"{name} ({host}:{port})")
+    if not_running:
+        print("Error: The following model servers are not running:")
+        for s in not_running:
+            print(f"  - {s}")
+        print("\nBefore starting the agent, please ensure all model servers are running via Docker.")
+        print("For example, launch each model server with a command like:")
+        print("  docker run -p 8000:8000 <llama-server-image>")
+        print("  docker run -p 8002:8002 <qwen-server-image>")
+        print("  docker run -p 8003:8003 <phi4-server-image>")
+        print("Replace <model-server-image> with the correct Docker image for each model.")
+        print()
+        sys.exit(1)
+    else:
+        print("All model servers are running.")
 
 API_KEY = "not_used"
 env_proxy = {}
@@ -66,9 +100,11 @@ async def run(query, agent, OVMS_MODEL_PROVIDER, stream: bool = False):
 
 
 if __name__ == "__main__":
+    # Check model servers before any agent/server setup
+    check_all_model_servers()
     parser = argparse.ArgumentParser(description="Run OpenAI Agent with optional query.")
     parser.add_argument("--query", type=str, default="List files in `/tmp` directory", help="Query to pass to the agent")
-    parser.add_argument("-m", "--model-choice", type=str, choices=["qwen", "llama", "phi4", "hermes"], default="qwen", help="Choose which model to use: 'qwen', 'llama', 'phi4', or 'hermes'")
+    parser.add_argument("-m", "--model-choice", type=str, choices=["qwen", "llama", "phi4"], default="qwen", help="Choose which model to use: 'qwen', 'llama', or 'phi4'")
     parser.add_argument("--weather-server-url", type=str, default="http://localhost:8080/sse", help="URL for the Weather MCP server (if using SSE)")
     parser.add_argument("--skip-weather-mcp", action="store_true", help="Skip Weather MCP server setup and connection")
     args = parser.parse_args()
@@ -95,9 +131,6 @@ if __name__ == "__main__":
     if args.model_choice == "llama":
         model_name = "Llama-3.1-8B-Instruct"
         base_url = "http://localhost:8000/v3"
-    elif args.model_choice == "hermes":
-        model_name = "Hermes-3-Llama-3.1-8B"
-        base_url = "http://localhost:8001/v3"
     elif args.model_choice == "qwen":
         model_name = "Qwen/Qwen3-4B"
         base_url = "http://localhost:8002/v3"
