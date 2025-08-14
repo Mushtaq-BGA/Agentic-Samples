@@ -34,7 +34,34 @@ grad_theme = gr.themes.Soft(
     text_size="lg",
 )
 
+async def qwen_streamer(message, history, chatbot):
+    # Use same logic as client.py for Qwen streaming
+    client = clients["Qwen/Qwen3-4B"]
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": message},
+    ]
+    stream = await client.chat.completions.create(
+        model="Qwen/Qwen3-4B",
+        messages=messages,
+        stream=True,
+        max_tokens=256,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}}
+    )
+    full_response = ""
+    async for chunk in stream:
+        delta = chunk.choices[0].delta
+        if delta and delta.content:
+            full_response += delta.content
+            chatbot[-1] = (message, full_response)
+            yield chatbot
+
 async def stream_response(message, history, model_id, chatbot):
+    if model_id == "Qwen/Qwen3-4B":
+        # Use Qwen-specific streamer
+        async for update in qwen_streamer(message, history, chatbot):
+            yield update
+        return
     client = clients[model_id]
     messages = []
     if history:
@@ -46,11 +73,13 @@ async def stream_response(message, history, model_id, chatbot):
         model=model_id,
         messages=messages,
         stream=True,
+        max_tokens=256
     )
     full_response = ""
     async for chunk in stream:
-        if chunk.choices[0].delta.content:
-            full_response += chunk.choices[0].delta.content
+        delta = chunk.choices[0].delta
+        if delta and delta.content:
+            full_response += delta.content
             chatbot[-1] = (message, full_response)
             yield chatbot
     # Do not use 'return' in async generator
@@ -70,6 +99,8 @@ def make_chat_tab(model):
                 def sync_stream_response(message, history):
                     history = history or []
                     chatbot_history = history + [(message, "")]
+                    # Show user message immediately
+                    yield chatbot_history, chatbot_history
                     loop = asyncio.new_event_loop()
                     asyncio.set_event_loop(loop)
                     async_gen = stream_response(message, history, model["id"], chatbot_history)
@@ -91,4 +122,4 @@ with gr.Blocks(css=custom_css, theme=grad_theme) as demo:
     for m in MODELS:
         make_chat_tab(m)
 
-demo.launch()
+demo.launch(server_name="0.0.0.0", server_port=7860)
