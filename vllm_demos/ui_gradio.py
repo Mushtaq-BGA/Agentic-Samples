@@ -1,3 +1,4 @@
+aryabhata_stop_strings = ["<|im_end|>", "<|end|>", "<im_start|>", "⁠```python\n", "⁠<|im_start|>", "]}}]}}]"]
 import argparse
 import gradio as gr
 import openai
@@ -7,14 +8,19 @@ MODELS = [
     {"name": "Llama-3.1-8B-Instruct", "id": "meta-llama/Llama-3.1-8B-Instruct", "base_url": "http://localhost:8000/v1", "color": "#8e24aa"},
     {"name": "Qwen3-4B", "id": "Qwen/Qwen3-4B", "base_url": "http://localhost:8001/v1", "color": "#039be5"},
     {"name": "Mistral-7B-Instruct-v0.2", "id": "mistralai/Mistral-7B-Instruct-v0.2", "base_url": "http://localhost:8002/v1", "color": "#43a047"},
+    {"name": "Aryabhata-1.0", "id": "PhysicsWallahAI/Aryabhata-1.0", "base_url": "http://localhost:8004/v1", "color": "#e65100"},
 ]
 
 clients = {m["id"]: openai.AsyncOpenAI(api_key="EMPTY", base_url=m["base_url"]) for m in MODELS}
 
 custom_css = """
 .gradio-container {background: linear-gradient(135deg, #e3f0ff 0%, #f8e8ff 100%);}
-.tab-nav {background: rgba(255,255,255,0.7); border-radius: 18px; margin-bottom: 0.25em; box-shadow: 0 2px 8px rgba(0,0,0,0.08);}
-.tab-item {font-size: 1.05em; border-radius: 18px 18px 0 0; margin-right: 4px; padding: 0.3em 1em;}
+.tab-nav {background: transparent; border-radius: 32px; margin-bottom: 0.25em; box-shadow: none; border: none; display: flex; justify-content: flex-start; gap: 0.5em;}
+.tab-item {font-size: 1.08em; border-radius: 32px !important; margin-right: 0.5em; padding: 0.5em 2em; border: none; background: #fff; color: #333; font-weight: 600; box-shadow: 0 2px 8px rgba(33,33,33,0.10); transition: background 0.2s, color 0.2s;}
+.tab-item[data-index="0"] {background: linear-gradient(90deg, #8e24aa 60%, #ce93d8 100%); color: #fff;}
+.tab-item[data-index="1"] {background: linear-gradient(90deg, #039be5 60%, #81d4fa 100%); color: #fff;}
+.tab-item[data-index="2"] {background: linear-gradient(90deg, #43a047 60%, #a5d6a7 100%); color: #fff;}
+.tab-item.selected {box-shadow: 0 4px 16px rgba(33,33,33,0.16); border: 2px solid #fff;}
 .model-header {font-size: 1.15em; font-weight: bold; margin-bottom: 0.2em; text-shadow: 0 1px 4px #fff; color: #8e24aa;}
 .model-id {font-size: 0.95em; color: #666; margin-bottom: 0.2em;}
 .gr-chatbot {border-radius: 32px !important; background: rgba(255,255,255,0.55) !important; box-shadow: 0 4px 24px rgba(33,33,33,0.08) !important; backdrop-filter: blur(8px) !important; margin-bottom: 0.2em !important;}
@@ -35,7 +41,6 @@ grad_theme = gr.themes.Soft(
 )
 
 async def qwen_streamer(message, history, chatbot):
-    # Use same logic as client.py for Qwen streaming
     client = clients["Qwen/Qwen3-4B"]
     messages = [
         {"role": "system", "content": "You are a helpful assistant."},
@@ -56,10 +61,43 @@ async def qwen_streamer(message, history, chatbot):
             chatbot[-1] = (message, full_response)
             yield chatbot
 
+async def aryabhata_streamer(message, history, chatbot):
+    client = clients["PhysicsWallahAI/Aryabhata-1.0"]
+    messages = [
+        {"role": "system", "content": "Think step-by-step; put only the final answer inside \\boxed{}."},
+        {"role": "user", "content": message},
+    ]
+    stream = await client.chat.completions.create(
+        model="PhysicsWallahAI/Aryabhata-1.0",
+        messages=messages,
+        stream=True,
+        max_tokens=256
+    )
+    full_response = ""
+    async for chunk in stream:
+        delta = chunk.choices[0].delta
+        if delta and delta.content:
+            full_response += delta.content
+            # Truncate at first stop string
+            stop_found = False
+            for stop_str in aryabhata_stop_strings:
+                if stop_str in full_response:
+                    idx = full_response.find(stop_str)
+                    full_response = full_response[:idx]
+                    stop_found = True
+                    break
+            chatbot[-1] = (message, full_response.strip())
+            yield chatbot
+            if stop_found:
+                return
+
 async def stream_response(message, history, model_id, chatbot):
     if model_id == "Qwen/Qwen3-4B":
-        # Use Qwen-specific streamer
         async for update in qwen_streamer(message, history, chatbot):
+            yield update
+        return
+    if model_id == "PhysicsWallahAI/Aryabhata-1.0":
+        async for update in aryabhata_streamer(message, history, chatbot):
             yield update
         return
     client = clients[model_id]
@@ -82,14 +120,12 @@ async def stream_response(message, history, model_id, chatbot):
             full_response += delta.content
             chatbot[-1] = (message, full_response)
             yield chatbot
-    # Do not use 'return' in async generator
 
 def make_chat_tab(model):
     with gr.Tab(label=model["name"]):
         with gr.Row():
             with gr.Column(scale=3):
                 chatbot = gr.Chatbot(height=400)
-                # Make textbox occupy most space, send button minimal
                 with gr.Row():
                     with gr.Column(scale=10):
                         textbox = gr.Textbox(label="Your message", placeholder="Type your message and press Enter...", lines=2)
@@ -111,9 +147,16 @@ def make_chat_tab(model):
                     except StopAsyncIteration:
                         pass
                     finally:
+                        try:
+                            loop.run_until_complete(async_gen.aclose())
+                        except Exception:
+                            pass
                         loop.close()
+                def clear_history():
+                    return [], []
                 textbox.submit(sync_stream_response, [textbox, state], [chatbot, state])
                 send_btn.click(sync_stream_response, [textbox, state], [chatbot, state])
+                chatbot.clear(clear_history, outputs=[chatbot, state])
             with gr.Column(scale=1):
                 gr.HTML(f'<div class="model-header">{model["name"]} Chatbot</div>')
                 gr.HTML(f'<div class="model-id">Model ID: {model["id"]}<br>Endpoint: {model["base_url"]}</div>')
