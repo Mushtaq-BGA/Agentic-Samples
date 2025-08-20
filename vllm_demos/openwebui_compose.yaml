@@ -1,0 +1,28 @@
+volumes:
+  openwebui:
+  pipelines:
+
+services:
+  openwebui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: openwebui
+    restart: unless-stopped
+#    env_file: .env
+    ports:
+     - "3001:8080"
+    volumes:
+      - openwebui:/app/backend/data
+    network_mode: host
+
+  pipelines:
+    image: ghcr.io/open-webui/pipelines:main
+    container_name: pipelines
+    volumes:
+      - pipelines:/app/pipelines
+    restart: always
+    environment:
+      - PIPELINES_API_KEY=0p3n-w3bu!
+    network_mode: host
+
+networks:
+    my_network:
