@@ -1,22 +1,35 @@
 #!/bin/bash
 
 # Docker image name
-# DOCKER_IMAGE="openvino/model_server:2025.2.1"
-DOCKER_IMAGE="pvelab/model_server:latest"
+DOCKER_IMAGE="openvino/model_server:2025.2.1"
+# DOCKER_IMAGE="pvelab/model_server:latest"
 
 # Define model configurations
+# MODEL_NAMES=(
+#   "Qwen3-4B-int8-ov"
+#   "Phi-4-mini-instruct-int8-ov"
+#   "Qwen3-8B"
+# )
+# MODEL_PATHS=(
+#   "/models/OpenVINO/Qwen3-4B-int8-ov"
+#   "/models/OpenVINO/Phi-4-mini-instruct-int8-ov"
+#   "/models/Qwen/Qwen3-8B"
+# )
+
 MODEL_NAMES=(
-  "Qwen3-4B-int8-ov"
-  "Phi-4-mini-instruct-int8-ov"
-  "Qwen3-8B"
+  "FLUX.1-schnell-int4-ov"
+  # "Phi-3.5-vision-instruct-int8-ov"
+  "Qwen2.5-VL-7B-Instruct-int8"
+  "llava-v1.6-mistral-7b-int8"
 )
 MODEL_PATHS=(
-  "/models/OpenVINO/Qwen3-4B-int8-ov"
-  "/models/OpenVINO/Phi-4-mini-instruct-int8-ov"
-  "/models/Qwen/Qwen3-8B"
+  "models/OpenVINO/FLUX.1-schnell-int4-ov"
+  # "models/OpenVINO/Phi-3.5-vision-instruct-int8-ov"
+  "models/Qwen2.5-VL-7B-Instruct-int8"
+  "models/llava-v1.6-mistral-7b-int8"
 )
-PORTS=(8005 8006 8007)
-CPUS=("5-14" "15-24" "25-34")
+PORTS=(8010 8011 8012)
+CPUS=("35-54" "55-74" "75-94")
 
 # Function to launch a model server
 launch_model_server() {
@@ -47,25 +60,6 @@ if [[ "$1" == "--list" || "$1" == "-l" ]]; then
 fi
 
 # Option to stop all containers launched by this script
-if [[ "$1" == "--add-model" && -n "$2" && -n "$3" ]]; then
-  new_name="$2"
-  new_path="$3"
-  echo "Adding new model: $new_name with path: $new_path"
-  MODEL_NAMES+=("$new_name")
-  MODEL_PATHS+=("$new_path")
-  # Assign next available port and CPU range
-  next_port=$((PORTS[-1]+1))
-  PORTS+=("$next_port")
-  # Simple CPU assignment: next range after last
-  last_cpu_range="${CPUS[-1]}"
-  last_end_cpu=$(echo $last_cpu_range | cut -d'-' -f2)
-  next_start_cpu=$((last_end_cpu+1))
-  next_end_cpu=$((next_start_cpu+9))
-  CPUS+=("$next_start_cpu-$next_end_cpu")
-  echo "Assigned port $next_port and CPUs $next_start_cpu-$next_end_cpu"
-  # Remove the argument so the main loop will launch all models including the new one
-  shift 3
-fi
 if [[ "$1" == "--stop" || "$1" == "-s" ]]; then
   echo "Stopping all OVMS containers..."
   for name in "${MODEL_NAMES[@]}"; do
@@ -75,19 +69,52 @@ if [[ "$1" == "--stop" || "$1" == "-s" ]]; then
   exit 0
 fi
 
-# Loop through all models and launch them
-for i in "${!MODEL_NAMES[@]}"; do
-  launch_model_server "${MODEL_NAMES[$i]}" "${MODEL_PATHS[$i]}" "${PORTS[$i]}" "${CPUS[$i]}"
-done
+# Show help
+if [[ "$1" == "--help" || "$1" == "-h" ]]; then
+  echo "Usage: $0 [OPTIONS]"
+  echo "Options:"
+  echo "  --list, -l                 List available models"
+  echo "  --launch, -a               Launch all models"
+  echo "  --name <model_name>, -n <model_name>  Launch a specific model by name"
+  echo "  --stop, -s                 Stop all running OVMS containers launched by this script"
+  echo "  --help, -h                 Show this help message"
+  exit 0
+fi
+
+# Option to launch all models
+if [[ "$1" == "--launch" || "$1" == "-a" ]]; then
+  for i in "${!MODEL_NAMES[@]}"; do
+    launch_model_server "${MODEL_NAMES[$i]}" "${MODEL_PATHS[$i]}" "${PORTS[$i]}" "${CPUS[$i]}"
+  done
+  exit 0
+fi
+
+# Option to launch a specific model by name
+if [[ "$1" == "--name" || "$1" == "-n" ]]; then
+  target_name="$2"
+  found=0
+  for i in "${!MODEL_NAMES[@]}"; do
+    if [[ "${MODEL_NAMES[$i]}" == "$target_name" ]]; then
+      found=1
+      launch_model_server "${MODEL_NAMES[$i]}" "${MODEL_PATHS[$i]}" "${PORTS[$i]}" "${CPUS[$i]}"
+      exit 0
+    fi
+  done
+  if [[ $found -eq 0 ]]; then
+    echo "Model $target_name not found in list."
+    exit 1
+  fi
+fi
+
 
 # command to to pull models from Hugging Face OpenVINO space
 # docker run --user $(id -u):$(id -g) \
 #     -v ./models:/models:rw \
 #     -e HF_TOKEN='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' \
 #     --rm openvino/model_server:2025.2.1 \
-#     --pull --source_model "OpenVINO/Qwen3-8B-int8-ov" \
+#     --pull --source_model "OpenVINO/Phi-3.5-vision-instruct-int8-ov" \
 #     --model_repository_path /models \
-#     --model_name OpenVINO/Qwen3-8B-int8-ov \
+#     --model_name OpenVINO/Phi-3.5-vision-instruct-int8-ov \
 #     --task text_generation
 
 # docker run --cpuset-cpus 5-14 --name ovms-qwen \
