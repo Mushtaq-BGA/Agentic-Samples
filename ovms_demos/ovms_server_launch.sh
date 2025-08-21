@@ -52,9 +52,9 @@ launch_model_server() {
 
 # Option to list model names
 if [[ "$1" == "--list" || "$1" == "-l" ]]; then
-  echo "Available models:"
-  for name in "${MODEL_NAMES[@]}"; do
-    echo "  $name"
+  echo "Available models, port mappings, and CPU assignments:"
+  for i in "${!MODEL_NAMES[@]}"; do
+    echo "  ${MODEL_NAMES[$i]} : Port ${PORTS[$i]} : CPUs ${CPUS[$i]}"
   done
   exit 0
 fi
