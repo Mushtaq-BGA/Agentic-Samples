@@ -53,9 +53,9 @@ fi
 
 # List models
 if [[ "$1" == "--list" || "$1" == "-l" ]]; then
-  echo "Available models:"
-  for name in "${MODELS[@]}"; do
-    echo "  $name"
+  echo "Available models, port mappings, and CPU threads:"
+  for i in "${!MODELS[@]}"; do
+    echo "  ${MODELS[$i]} : Port ${PORTS[$i]} : Threads ${THREADS[$i]}"
   done
   exit 0
 fi
