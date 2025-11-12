@@ -47,13 +47,15 @@ output/
 !requirements.txt
 !README.md
 
-# Test images
-test_image.*
-*.jpg
-*.png
-*.jpeg
-*.gif
-!demo_*.png
+# Test images - allow specific test files
+#test_image.*
+#*.jpg
+#*.png
+#*.jpeg
+#*.gif
+#!demo_*.png
+!example_*.jpg
+!test_image.png
 
 # OS
 .DS_Store
