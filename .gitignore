@@ -3,3 +3,19 @@ ovms_image_generation/.gradio/
 models/
 models/
 ovagent1/models
+
+# Ignore OpenVINO/model artifacts and large model folders (added to avoid committing GB files)
+# dnn and vlm model output folders
+dnn-samples/*_ov/
+vlm_ov/*_ov/
+vlm_ov/openvino.genai/
+
+# Generic OpenVINO/model files
+**/*_ov/*.bin
+**/*_ov/*.xml
+**/*_ov/*tokenizer*
+**/*_ov/*.json
+**/*_ov/*.pt
+
+# Large sample assets not needed in repo
+vlm_ov/sample.mp4
