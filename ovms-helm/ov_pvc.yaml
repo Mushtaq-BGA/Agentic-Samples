@@ -1,0 +1,89 @@
+# OVMS Helm values for the OpenVINO Operator chart
+
+deployment_parameters:
+  replicas: 1
+  image_pull_policy: IfNotPresent
+
+image:
+  repository: openvino/model_server
+  tag: latest
+
+service_parameters:
+  rest_port: 8080
+  grpc_port: 9000
+  type: LoadBalancer
+
+resources:
+  requests:
+    cpu: "2"
+    memory: "4Gi"
+  limits:
+    cpu: "8"
+    memory: "16Gi"
+
+model_storage:
+  type: filesystem
+  path: /models
+  volume:
+    pvc:
+      enabled: true
+      claimName: ovms-model-pvc
+      accessModes:
+        - ReadWriteOnce
+      resources:
+        requests:
+          storage: 50Gi
+      storageClassName: ""
+
+models_repository:
+  # These are needed because chart references cloud storage config
+  type: filesystem
+  s3_endpoint: ""
+  s3_access_key_id: ""
+  s3_secret_access_key: ""
+  s3_bucket: ""
+  gcp_creds_secret_name: ""
+  gcp_project_id: ""
+  azure_storage_account: ""
+  azure_storage_key: ""
+  azure_container_name: ""
+
+models_settings:
+  single_model_mode: true
+  model_name: "my_model"         # Change to your model name
+  model_version: ""
+  enable_dynamic_batching: false
+  enable_model_versioning: false
+  # If you want multi-model / config-based mode, you would need config_configmap_name / config_path instead
+
+server_settings:
+  file_system_poll_wait_seconds: 0
+  # log_level might also go here depending on chart version
+  log_level: INFO
+
+logging:
+  # Sometimes there’s a separate logging block; this is a placeholder
+  level: INFO
+
+metrics:
+  enabled: true
+  port: 8082
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 80
+
+podAnnotations: {}
+podLabels: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
