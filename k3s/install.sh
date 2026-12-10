@@ -2,7 +2,8 @@
 # Copyright (C) 2025-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 # =============================================================================
-# Intel® Agent Toolkit — single-node K3s with KServe, CloudNativePG, LiteLLM and kagent
+# Intel® Agent Toolkit — single-node K3s with KServe, CloudNativePG, a model gateway
+# (LiteLLM or agentgateway, see GATEWAY in config.env) and kagent
 #
 # Usage: ./k3s/install.sh [command] [-y]
 #   install      (default) stop the Docker stack, install or update everything
@@ -59,10 +60,11 @@ ensure_secrets() {
     touch "${SECRETS_FILE}"; chmod 600 "${SECRETS_FILE}"
     for key in POSTGRES_ADMIN_PASSWORD LITELLM_DB_PASSWORD LITELLM_MASTER_KEY LITELLM_SALT_KEY \
                KAGENT_OWNER_PASSWORD KAGENT_READWRITE_PASSWORD \
-               SUBSTRATE_OWNER_PASSWORD SUBSTRATE_READWRITE_PASSWORD; do
+               SUBSTRATE_OWNER_PASSWORD SUBSTRATE_READWRITE_PASSWORD \
+               AGENTGATEWAY_ADMIN_KEY AGENTGATEWAY_KAGENT_KEY; do
         [[ -n "$(secret_get "${key}")" ]] && continue
         case "${key}" in
-            LITELLM_MASTER_KEY) value="sk-$(openssl rand -hex 16)" ;;
+            LITELLM_MASTER_KEY|AGENTGATEWAY_*_KEY) value="sk-$(openssl rand -hex 16)" ;;
             *)                  value="$(openssl rand -hex 16)" ;;   # hex: no URL escaping needed
         esac
         echo "${key}=${value}" >> "${SECRETS_FILE}"
@@ -298,6 +300,128 @@ PY
     echo "${key}"
 }
 
+# The in-cluster OpenAI base URL of the active gateway (kagent and clients use it).
+gateway_url() {
+    case "${GATEWAY}" in
+        litellm)      echo "http://litellm.litellm.svc.cluster.local:4000/v1" ;;
+        agentgateway) echo "http://ai-gateway.ai-gateway.svc.cluster.local:4000/v1" ;;
+    esac
+}
+
+install_agentgateway() {
+    step "agentgateway ${AGENTGATEWAY_VERSION}"
+    if ! kubectl get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then
+        kubectl apply --server-side -f \
+            "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/standard-install.yaml" >/dev/null
+    fi
+    helm_install agentgateway-crds oci://cr.agentgateway.dev/charts/agentgateway-crds agentgateway-system \
+        --version "v${AGENTGATEWAY_VERSION}" --wait --timeout 5m
+    helm_install agentgateway oci://cr.agentgateway.dev/charts/agentgateway agentgateway-system \
+        --version "v${AGENTGATEWAY_VERSION}" --wait --timeout 5m
+    ns_apply ai-gateway
+    # API keys, one per client: the Bearer token is checked against this Secret.
+    secret_apply ai-gateway ai-gateway-api-keys \
+        "admin=$(secret_get AGENTGATEWAY_ADMIN_KEY)" "kagent=$(secret_get AGENTGATEWAY_KAGENT_KEY)"
+    # The Gateway's data-plane Service (ai-gateway:4000) is a LoadBalancer: K3s ServiceLB
+    # serves it on host port 4000. The policy copies "model" from the JSON body into a
+    # header before routing, so each model's HTTPRoute can match on it.
+    kubectl apply -f - >/dev/null <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: agentgateway
+spec:
+  controllerName: agentgateway.dev/agentgateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: ai-gateway
+  namespace: ai-gateway
+spec:
+  gatewayClassName: agentgateway
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 4000
+      allowedRoutes:
+        namespaces: { from: All }
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: extract-model-header
+  namespace: ai-gateway
+spec:
+  targetRefs:
+    - { group: gateway.networking.k8s.io, kind: Gateway, name: ai-gateway }
+  traffic:
+    phase: PreRouting
+    transformation:
+      request:
+        set:
+          - name: X-Gateway-Base-Model-Name
+            value: 'string(json(request.body).model)'
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: api-key-auth
+  namespace: ai-gateway
+spec:
+  targetRefs:
+    - { group: gateway.networking.k8s.io, kind: Gateway, name: ai-gateway }
+  traffic:
+    apiKeyAuthentication:
+      mode: Strict
+      secretRef: { name: ai-gateway-api-keys }
+EOF
+    kubectl -n ai-gateway wait gateway/ai-gateway --for=condition=Programmed --timeout=5m >/dev/null
+    ok "agentgateway ready (http://localhost:4000/v1, key: AGENTGATEWAY_ADMIN_KEY in k3s/.secrets)"
+}
+
+# Route a model through agentgateway: requests with "model": MODEL_NAME go to its predictor.
+agentgateway_route() {
+    kubectl apply -f - >/dev/null <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ${MODEL_NAME}
+  namespace: models
+spec:
+  parentRefs:
+    - { group: gateway.networking.k8s.io, kind: Gateway, name: ai-gateway, namespace: ai-gateway, sectionName: http }
+  rules:
+    - matches:
+        - headers:
+            - { name: X-Gateway-Base-Model-Name, type: Exact, value: ${MODEL_NAME} }
+      timeouts: { request: 600s }
+      backendRefs:
+        - { kind: Service, name: ${MODEL_NAME}-predictor, port: 80 }
+EOF
+}
+
+# Install the selected gateway and remove the other one.
+install_gateway() {
+    case "${GATEWAY}" in
+        litellm)
+            if helm -n agentgateway-system status agentgateway >/dev/null 2>&1; then
+                step "Removing agentgateway (GATEWAY=litellm)"
+                kubectl delete namespace ai-gateway --ignore-not-found --wait=true >/dev/null
+                kubectl -n models delete httproute "${MODEL_NAME}" --ignore-not-found >/dev/null 2>&1 || true
+                helm -n agentgateway-system uninstall agentgateway agentgateway-crds >/dev/null
+            fi
+            install_litellm ;;
+        agentgateway)
+            if helm -n litellm status litellm >/dev/null 2>&1; then
+                step "Removing LiteLLM (GATEWAY=agentgateway; its database is kept)"
+                helm -n litellm uninstall litellm >/dev/null
+            fi
+            install_agentgateway ;;
+        *) die "GATEWAY must be litellm or agentgateway (config.env)" ;;
+    esac
+}
+
 install_model() {
     step "Model ${MODEL_NAME} (KServe InferenceService)"
     ns_apply models
@@ -375,7 +499,8 @@ spec:
 EOF
     info "downloading ${MODEL_ID} and loading it (first time: several minutes)..."
     kubectl -n models wait "isvc/${MODEL_NAME}" --for=condition=Ready --timeout=45m >/dev/null
-    ok "${MODEL_NAME} ready ($(model_url))"
+    [[ "${GATEWAY}" == "agentgateway" ]] && agentgateway_route
+    ok "${MODEL_NAME} ready ($(model_url), via ${GATEWAY})"
 }
 
 install_kagent_cli() {
@@ -402,11 +527,14 @@ atelet:
     - { name: HTTPS_PROXY, value: "${HTTPS_PROXY_URL}" }
     - { name: NO_PROXY,    value: "${NO_PROXY_LIST}" }
 EOF
-    printf '# Generated by install.sh from config.env — do not edit.\nproviders:\n  openAI:\n    model: "%s"\n' \
-        "${MODEL_NAME}" > "${DIR}/kagent/model-values.yaml"
-    # kagent reaches LiteLLM with its own virtual key; the installer reads it as OPENAI_API_KEY.
+    # Full DNS name: the sandboxes' egress policy only allows names, not IPs.
+    printf '# Generated by install.sh from config.env — do not edit.\nproviders:\n  openAI:\n    model: "%s"\n    config:\n      baseUrl: "%s"\n' \
+        "${MODEL_NAME}" "$(gateway_url)" > "${DIR}/kagent/model-values.yaml"
+    # kagent has its own key on either gateway; the installer reads it as OPENAI_API_KEY.
+    local key
+    if [[ "${GATEWAY}" == "litellm" ]]; then key="$(litellm_key kagent)"; else key="$(secret_get AGENTGATEWAY_KAGENT_KEY)"; fi
     # --profile minimal: none of the ten sample agents (each would be its own sandbox).
-    OPENAI_API_KEY="$(litellm_key kagent)" kagent \
+    OPENAI_API_KEY="${key}" kagent \
         --config "${DIR}/kagent/config.yaml" install --skip-database-setup --profile minimal
     kubectl apply -f "${DIR}/manifests/test-agent.yaml" >/dev/null
     ok "kagent ready (UI: http://localhost:8080)"
@@ -415,7 +543,11 @@ EOF
 summary() {
     echo
     echo "  kagent UI       : http://localhost:8080"
-    echo "  LiteLLM         : http://localhost:4000/v1   (dashboard /ui: admin + LITELLM_MASTER_KEY in k3s/.secrets)"
+    if [[ "${GATEWAY}" == "litellm" ]]; then
+        echo "  LiteLLM         : http://localhost:4000/v1   (dashboard /ui: admin + LITELLM_MASTER_KEY in k3s/.secrets)"
+    else
+        echo "  agentgateway    : http://localhost:4000/v1   (key: AGENTGATEWAY_ADMIN_KEY in k3s/.secrets)"
+    fi
     echo "  Model           : ${MODEL_NAME} → $(model_url)"
     echo "  kubectl         : export KUBECONFIG=${KUBECONFIG}"
     echo "  Check           : ./k3s/install.sh validate"
@@ -424,7 +556,7 @@ summary() {
 # --- Commands --------------------------------------------------------------------
 cmd_install() {
     echo "This installs K3s ${K3S_VERSION}, cert-manager ${CERT_MANAGER_VERSION}, KServe ${KSERVE_VERSION},"
-    echo "CloudNativePG (PostgreSQL 16), LiteLLM ${LITELLM_VERSION} (Rust gateway: ${LITELLM_RUST_FIRST}),"
+    echo "CloudNativePG (PostgreSQL 16), the gateway ${GATEWAY},"
     echo "the model ${MODEL_NAME} and kagent ${KAGENT_VERSION}, using sudo for K3s."
     echo "It first stops the Docker stack (docker/agent-toolkit.sh down; its data is kept)."
     confirm "Continue?"
@@ -435,8 +567,8 @@ cmd_install() {
     install_cert_manager
     install_kserve
     install_postgres
-    install_litellm
-    install_model
+    install_gateway
+    if [[ "${DEPLOY_MODEL}" == "true" ]]; then install_model; else info "skipping the model (DEPLOY_MODEL=false)"; fi
     install_kagent
     summary
 }
@@ -448,20 +580,33 @@ cmd_status() {
     echo; kubectl get pods -A
 }
 
+# One chat completion through the active gateway's host port.
+admin_key() {
+    if [[ "${GATEWAY}" == "litellm" ]]; then secret_get LITELLM_MASTER_KEY; else secret_get AGENTGATEWAY_ADMIN_KEY; fi
+}
+gateway_chat() {   # gateway_chat [KEY]
+    curl -sf --noproxy '*' --max-time 300 http://127.0.0.1:4000/v1/chat/completions \
+        -H "Authorization: Bearer ${1-$(admin_key)}" \
+        -H 'Content-Type: application/json' \
+        -d "{\"model\": \"${MODEL_NAME}\", \"max_tokens\": 16, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with the single word: ready\"}]}" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
+}
+
 cmd_validate() {
     local failed=0 sid
     check() { if "$@" >/dev/null 2>&1; then ok "${CHECK}"; else warn "FAIL: ${CHECK}"; failed=$(( failed + 1 )); fi; }
     CHECK="node ready"; check kubectl wait --for=condition=Ready node --all --timeout=10s
     CHECK="postgres ready"; check kubectl -n postgres wait cluster/postgres --for=condition=Ready --timeout=10s
-    CHECK="model ${MODEL_NAME} ready"; check kubectl -n models wait "isvc/${MODEL_NAME}" --for=condition=Ready --timeout=10s
-    CHECK="chat completion through LiteLLM (${MODEL_NAME})"
-    check litellm_py "${MODEL_NAME}" <<PY
-${LITELLM_CLIENT}
-r = call("/v1/chat/completions", {"model": sys.argv[1], "max_tokens": 16,
-         "messages": [{"role": "user", "content": "Reply with the single word: ready"}]}, timeout=300)
-print(r["choices"][0]["message"]["content"])
-PY
+    CHECK="${GATEWAY} rejects a wrong API key"; check test "$(gateway_chat sk-wrong 2>/dev/null)" = ""
+    if [[ "${DEPLOY_MODEL}" == "true" ]]; then
+        CHECK="model ${MODEL_NAME} ready"; check kubectl -n models wait "isvc/${MODEL_NAME}" --for=condition=Ready --timeout=10s
+        CHECK="chat completion through ${GATEWAY} on localhost:4000 (${MODEL_NAME})"
+        check gateway_chat
+    else
+        info "no model deployed (DEPLOY_MODEL=false): skipping the chat and agent prompt checks"
+    fi
     CHECK="kagent agent 'assistant' ready"; check kubectl -n kagent wait agent/assistant --for=condition=Ready --timeout=10m
+    [[ "${DEPLOY_MODEL}" == "true" ]] || { (( failed == 0 )) || die "${failed} check(s) failed"; ok "All checks passed"; return; }
     CHECK="prompt to the kagent agent 'assistant'"
     sid="$(kagent agent session create --agent assistant -o json 2>/dev/null \
         | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' 2>/dev/null || true)"

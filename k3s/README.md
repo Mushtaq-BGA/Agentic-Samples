@@ -1,12 +1,13 @@
 # Intel® Agent Toolkit — K3s
 
-A single-node Kubernetes setup: [K3s](https://k3s.io), [KServe](https://kserve.github.io) for the model, [CloudNativePG](https://cloudnative-pg.io) for PostgreSQL, the [LiteLLM](https://github.com/BerriAI/litellm) gateway, and [kagent](https://kagent.dev) for agents. Everything except K3s is installed from Helm charts by one script.
+A single-node Kubernetes setup: [K3s](https://k3s.io), [KServe](https://kserve.github.io) for the model, [CloudNativePG](https://cloudnative-pg.io) for PostgreSQL, a model gateway ([LiteLLM](https://github.com/BerriAI/litellm) or [agentgateway](https://agentgateway.dev), your choice), and [kagent](https://kagent.dev) for agents. Everything except K3s is installed from Helm charts by one script.
 
 ```
 browser ─► kagent UI :8080 ─► kagent (agents in Substrate gVisor sandboxes)
                                   │ OpenAI API, own LiteLLM key
                                   ▼
-client  ─► LiteLLM :4000 ───────► KServe InferenceService iim-qwen3-4b (IIM, vLLM on Xeon)
+client  ─► gateway :4000 ───────► KServe InferenceService iim-qwen3-4b (IIM, vLLM on Xeon)
+           LiteLLM or agentgateway
               │
               ▼
         PostgreSQL 16 (CloudNativePG): litellm db · kagent db (schemas kagent + substrate)
@@ -18,7 +19,8 @@ client  ─► LiteLLM :4000 ───────► KServe InferenceService ii
 | cert-manager | v1.21.3 | Helm `oci://quay.io/jetstack/charts/cert-manager` | `cert-manager` |
 | KServe | v0.21.0, Standard mode (no Knative/Istio) | Helm `kserve-crd`, `kserve-resources` | `kserve` |
 | CloudNativePG | operator 1.31.0 (chart 0.30.0) + `cluster` chart 0.9.0 | Helm `cnpg/cloudnative-pg`, `cnpg/cluster` | `cnpg-system`, `postgres` |
-| LiteLLM | 1.113.1, `LITELLM_RUST_FIRST=true` | Helm `oci://ghcr.io/berriai/litellm/chart/litellm` | `litellm` |
+| LiteLLM (`GATEWAY=litellm`) | 1.113.1, `LITELLM_RUST_FIRST=true` | Helm `oci://ghcr.io/berriai/litellm/chart/litellm` | `litellm` |
+| agentgateway (`GATEWAY=agentgateway`) | 1.8.1, Gateway API v1.6.1 | Helm `oci://cr.agentgateway.dev/charts/agentgateway` | `agentgateway-system`, `ai-gateway` |
 | Model | `iim-qwen3-4b` (IIM image) | InferenceService | `models` |
 | kagent + Substrate | 1.0.1 + 1.0.0 | `kagent install` CLI (runs the kagent and Substrate Helm charts) | `kagent`, `ate-system`, `podcertificate-controller-system` |
 
@@ -33,19 +35,32 @@ client  ─► LiteLLM :4000 ───────► KServe InferenceService ii
 ```bash
 vi k3s/config.env          # versions, proxy, model, CPU/memory
 ./k3s/install.sh           # asks once, then installs everything (-y: no prompt)
-./k3s/install.sh validate  # chat through LiteLLM, then a prompt to the kagent agent
+./k3s/install.sh validate  # chat through the gateway, then a prompt to the kagent agent
 ```
+
+To install the platform first and the model later: `DEPLOY_MODEL=false ./k3s/install.sh`, then `./k3s/install.sh` again.
 
 `install.sh` first stops the Docker stack (`docker/agent-toolkit.sh down`; its data stays) so the two do not compete for ports and CPU. It is idempotent: run it again after changing `config.env`.
 
 | Endpoint | Address |
 |---|---|
 | kagent UI | `http://localhost:8080` |
-| LiteLLM API | `http://localhost:4000/v1` — key: `LITELLM_MASTER_KEY` in `k3s/.secrets` |
-| LiteLLM dashboard | `http://localhost:4000/ui` — user `admin`, password `LITELLM_MASTER_KEY` |
+| Model API (either gateway) | `http://localhost:4000/v1` — key in `k3s/.secrets`: `LITELLM_MASTER_KEY` or `AGENTGATEWAY_ADMIN_KEY` |
+| LiteLLM dashboard (`GATEWAY=litellm`) | `http://localhost:4000/ui` — user `admin`, password `LITELLM_MASTER_KEY` |
 | kubectl | `export KUBECONFIG=~/.kube/k3s.yaml` |
 
 Both UIs use K3s's built-in load balancer on the host ports. Over SSH, forward 8080 and 4000.
+
+## Gateway: LiteLLM or agentgateway
+
+`GATEWAY` in `config.env` selects the model gateway. Both serve the OpenAI API on `http://localhost:4000/v1` and take `Authorization: Bearer <key>`, so clients and kagent only change their key.
+
+| | `litellm` (default) | `agentgateway` |
+|---|---|---|
+| Keys | `LITELLM_MASTER_KEY`, plus a virtual key per client | `AGENTGATEWAY_ADMIN_KEY`; kagent has its own key |
+| Extras | Spend tracking, budgets, dashboard at `/ui` | Lightweight Rust proxy; routes by the `"model"` field of the request |
+
+To switch, change `GATEWAY` and run `./k3s/install.sh` again. It removes the other gateway (LiteLLM's database is kept) and points kagent at the new one. See [docs/agent-flows.md](docs/agent-flows.md) for the agent flow and the security checks at each step.
 
 ## How the pieces fit
 
