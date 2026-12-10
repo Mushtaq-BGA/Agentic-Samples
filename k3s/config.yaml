@@ -5,14 +5,16 @@
 
 gateway: litellm                # litellm | agentgateway; rerun to switch
 
-model:
+model:                          # templates: manifests/model/
   deploy: true
-  name: iim-qwen3-4b
-  id: Qwen/Qwen3-4B
-  image: docker.io/intel/inference-xeon-qwen-qwen3-4b:0.1.0
-  tool_parser: hermes
+  kind: inferenceservice        # inferenceservice | llminferenceservice
+  id: Qwen/Qwen3-4B             # Hugging Face id
   cpu: 32
   memory: 40Gi                  # includes 8Gi /dev/shm
+  storage: 20Gi                 # PVC for the weights (downloaded once)
+  name: ""                      # empty: iim-<model>, e.g. iim-qwen3-4b
+  image: ""                     # empty: docker.io/intel/inference-xeon-<org>-<model>:0.1.0
+  tool_parser: hermes
   kv_cache_gb: 16
 
 litellm:

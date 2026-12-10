@@ -1,0 +1,47 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# KServe InferenceService for an IIM model (model.kind: inferenceservice).
+# atk-lite.sh fills in the MODEL_* placeholders from config.yaml or the environment.
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: ${MODEL_NAME}
+  namespace: models
+  annotations:
+    serving.kserve.io/deploymentMode: Standard
+    serving.kserve.io/autoscalerClass: none
+spec:
+  predictor:
+    minReplicas: 1
+    maxReplicas: 1
+    deploymentStrategy: { type: Recreate }      # one node: no room for a second copy
+    containers:
+      - name: kserve-container                  # KServe requires this name
+        image: ${MODEL_IMAGE}
+        args: ["serve"]
+        env:
+          - { name: STORAGE_URI, value: "pvc://${MODEL_NAME}-weights" }   # weights.yaml, at /mnt/models
+          - { name: INFERENCE_MODEL_ID, value: "${MODEL_ID}" }
+          - { name: HF_HUB_OFFLINE, value: "1" }
+          - { name: VLLM_NO_USAGE_STATS, value: "1" }
+          - { name: VLLM_CPU_KVCACHE_SPACE, value: "${MODEL_KV_CACHE_GB}" }
+          - name: INFERENCE_ENGINE_ARGS
+            value: '{"model":"/mnt/models","served-model-name":"${MODEL_NAME}","max-model-len":"auto","enable-auto-tool-choice":true,"tool-call-parser":"${MODEL_TOOL_PARSER}"}'
+        ports:
+          - { name: http, containerPort: 8000, protocol: TCP }
+        startupProbe:   { httpGet: { path: /health, port: 8000 }, periodSeconds: 10, failureThreshold: 180 }
+        readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 10, timeoutSeconds: 5 }
+        livenessProbe:  { httpGet: { path: /health, port: 8000 }, periodSeconds: 30, timeoutSeconds: 10 }
+        resources:
+          requests: { cpu: "${MODEL_CPU}", memory: ${MODEL_MEMORY} }
+          limits:   { cpu: "${MODEL_CPU}", memory: ${MODEL_MEMORY} }
+        securityContext:
+          runAsUser: 1001
+          runAsGroup: 0
+          allowPrivilegeEscalation: false
+          capabilities: { add: ["SYS_NICE"] }    # lets vLLM bind memory to its NUMA node
+        volumeMounts:
+          - { name: dshm, mountPath: /dev/shm }
+    volumes:
+      - name: dshm
+        emptyDir: { medium: Memory, sizeLimit: 8Gi }

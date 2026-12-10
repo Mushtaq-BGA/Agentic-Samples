@@ -25,9 +25,10 @@ import shlex, sys, yaml
 c = yaml.safe_load(open(sys.argv[1]))
 m, p = c["model"], c["proxy"]
 out = {
-    "GATEWAY": c["gateway"], "DEPLOY_MODEL": m["deploy"],
-    "MODEL_NAME": m["name"], "MODEL_ID": m["id"], "MODEL_IMAGE": m["image"],
+    "GATEWAY": c["gateway"], "DEPLOY_MODEL": m["deploy"], "MODEL_KIND": m.get("kind", "inferenceservice"),
+    "MODEL_NAME": m.get("name"), "MODEL_ID": m["id"], "MODEL_IMAGE": m.get("image"),
     "MODEL_TOOL_PARSER": m["tool_parser"], "MODEL_CPU": m["cpu"], "MODEL_MEMORY": m["memory"],
+    "MODEL_STORAGE": m.get("storage", "20Gi"),
     "MODEL_KV_CACHE_GB": m["kv_cache_gb"], "LITELLM_RUST_FIRST": c["litellm"]["rust_first"],
     "HTTP_PROXY_URL": p["http"], "HTTPS_PROXY_URL": p["https"], "NO_PROXY_LIST": p["no_proxy"],
     "DOCKERHUB_FROM_DOCKER_CONFIG": c["dockerhub_from_docker_config"],
@@ -41,6 +42,13 @@ EOF
 config="$(load_config)" || { echo "cannot read ${DIR}/config.yaml" >&2; exit 1; }
 eval "${config}"
 HF_TOKEN="${HF_TOKEN:-}"
+# Name and IIM image follow from the Hugging Face id unless set: Qwen/Qwen3-4B ->
+# iim-qwen3-4b and docker.io/intel/inference-xeon-qwen-qwen3-4b:0.1.0
+# shellcheck disable=SC2153  # MODEL_ID comes from load_config
+model_slug="${MODEL_ID,,}"
+[[ -n "${MODEL_NAME}" ]] || MODEL_NAME="iim-${model_slug##*/}"
+[[ -n "${MODEL_IMAGE}" ]] || MODEL_IMAGE="docker.io/intel/inference-xeon-${model_slug//\//-}:0.1.0"
+case "${MODEL_KIND}" in inferenceservice|llminferenceservice) ;; *) echo "model.kind must be inferenceservice or llminferenceservice" >&2; exit 1 ;; esac
 SECRETS_FILE="${DIR}/.secrets"
 export KUBECONFIG="${KUBECONFIG:-${HOME}/.kube/k3s.yaml}"
 export PATH="${HOME}/.local/bin:${PATH}"
@@ -94,6 +102,23 @@ ensure_secrets() {
 }
 
 ns_apply() { kubectl create namespace "$1" --dry-run=client -o yaml | kubectl apply -f - >/dev/null; }
+
+# Print a template with its ${VAR} placeholders filled in; unknown placeholders are an error.
+TEMPLATE_VARS=(MODEL_NAME MODEL_ID MODEL_IMAGE MODEL_CPU MODEL_MEMORY MODEL_STORAGE MODEL_TOOL_PARSER MODEL_KV_CACHE_GB
+               KSERVE_VERSION HTTP_PROXY_URL HTTPS_PROXY_URL NO_PROXY_LIST)
+render() {
+    local v args=()
+    for v in "${TEMPLATE_VARS[@]}"; do args+=("${v}=${!v}"); done
+    # shellcheck disable=SC2016  # ${...} is the placeholder pattern, not a shell expansion
+    python3 -I -c '
+import re, sys
+path, vals = sys.argv[1], dict(a.split("=", 1) for a in sys.argv[2:])
+def fill(m):
+    if m.group(1) not in vals:
+        sys.exit(f"{path}: unknown placeholder ${{{m.group(1)}}}")
+    return vals[m.group(1)]
+sys.stdout.write(re.sub(r"\$\{([A-Z_]+)\}", fill, open(path).read()))' "$1" "${args[@]}"
+}
 
 # Idempotent Secret: secret_apply NS NAME [--type=TYPE] key=value...
 secret_apply() {
@@ -186,7 +211,22 @@ install_kserve() {
         --set kserve.controller.gateway.disableIngressCreation=true \
         --set kserve.controller.gateway.disableIstioVirtualHost=true \
         --wait --timeout 10m
-    ok "KServe ready"
+    if [[ "${MODEL_KIND}" == "llminferenceservice" ]]; then
+        # Shared objects (configmap, ClusterStorageContainer, issuer) come from kserve-resources.
+        helm_install kserve-llmisvc-crd oci://ghcr.io/kserve/charts/kserve-llmisvc-crd kserve \
+            --version "${KSERVE_VERSION}" --wait
+        helm_install kserve-llmisvc-resources oci://ghcr.io/kserve/charts/kserve-llmisvc-resources kserve \
+            --version "${KSERVE_VERSION}" --set kserve.version="${KSERVE_VERSION}" \
+            --set kserve.createSharedResources=false --wait --timeout 10m
+        # The presets (kserve-config-llm-*) that every LLMInferenceService is merged over.
+        helm_install kserve-runtime-configs oci://ghcr.io/kserve/charts/kserve-runtime-configs kserve \
+            --version "${KSERVE_VERSION}" --set kserve.version="${KSERVE_VERSION}" \
+            --set kserve.llmisvcConfigs.enabled=true --wait \
+            --force-conflicts   # the controller rewrites CPU quantities in the presets
+        ok "KServe ready (with the LLMInferenceService controller)"
+    else
+        ok "KServe ready"
+    fi
 }
 
 install_postgres() {
@@ -257,7 +297,14 @@ kagent_database() {
     ok "kagent and Substrate schemas, roles and connection Secrets ready"
 }
 
-model_url() { echo "http://${MODEL_NAME}-predictor.models.svc.cluster.local/v1"; }
+model_url() {
+    if [[ "${MODEL_KIND}" == "llminferenceservice" ]]; then
+        echo "http://${MODEL_NAME}-kserve-workload-svc.models.svc.cluster.local:8000/v1"
+    else
+        echo "http://${MODEL_NAME}-predictor.models.svc.cluster.local/v1"
+    fi
+}
+model_resource() { if [[ "${MODEL_KIND}" == "llminferenceservice" ]]; then echo llminferenceservice; else echo isvc; fi; }
 
 install_litellm() {
     step "LiteLLM ${LITELLM_VERSION} (Rust gateway: ${LITELLM_RUST_FIRST})"
@@ -306,22 +353,34 @@ def call(path, body=None, timeout=60):
         return json.load(r)
 '
 
-# A LiteLLM virtual key per client, created once and kept in .secrets: litellm_key ALIAS
+# A LiteLLM virtual key per client, kept in .secrets: litellm_key ALIAS
+# The key is registered again (same value) when LiteLLM's database no longer has it,
+# e.g. after an uninstall, which deletes the database but keeps .secrets.
 litellm_key() {
     local env_key="LITELLM_KEY_${1^^}" key
     key="$(secret_get "${env_key}")"
-    if [[ -z "${key}" ]]; then
-        key="$(litellm_py "$1" <<PY
+    key="$(litellm_py "$1" "${key}" <<PY
 ${LITELLM_CLIENT}
+alias, key = sys.argv[1], sys.argv[2]
+if key:
+    try:
+        call("/key/info?key=" + key)
+        print(key)
+        sys.exit(0)
+    except urllib.error.HTTPError:
+        pass
 try:
-    call("/key/delete", {"key_aliases": [sys.argv[1]]})
+    call("/key/delete", {"key_aliases": [alias]})
 except Exception:
     pass
-print(call("/key/generate", {"key_alias": sys.argv[1]})["key"])
+body = {"key_alias": alias}
+if key:
+    body["key"] = key
+print(call("/key/generate", body)["key"])
 PY
 )"
-        secret_set "${env_key}" "${key}"
-    fi
+    [[ "${key}" == sk-* ]] || die "could not create the LiteLLM key ${1}"
+    secret_set "${env_key}" "${key}"
     echo "${key}"
 }
 
@@ -341,8 +400,11 @@ install_agentgateway() {
     fi
     helm_install agentgateway-crds oci://cr.agentgateway.dev/charts/agentgateway-crds agentgateway-system \
         --version "v${AGENTGATEWAY_VERSION}" --wait --timeout 5m
+    local inference=false
+    [[ "${MODEL_KIND}" == "llminferenceservice" ]] && inference=true   # routes to InferencePools
     helm_install agentgateway oci://cr.agentgateway.dev/charts/agentgateway agentgateway-system \
-        --version "v${AGENTGATEWAY_VERSION}" --wait --timeout 5m
+        --version "v${AGENTGATEWAY_VERSION}" --set inferenceExtension.enabled="${inference}" \
+        --wait --timeout 5m
     ns_apply ai-gateway
     # API keys, one per client: the Bearer token is checked against this Secret.
     secret_apply ai-gateway ai-gateway-api-keys \
@@ -397,33 +459,13 @@ spec:
   targetRefs:
     - { group: gateway.networking.k8s.io, kind: Gateway, name: ai-gateway }
   traffic:
+    phase: PreRouting               # check the key before routing: no key, no 404 for unknown models
     apiKeyAuthentication:
       mode: Strict
       secretRef: { name: ai-gateway-api-keys }
 EOF
     kubectl -n ai-gateway wait gateway/ai-gateway --for=condition=Programmed --timeout=5m >/dev/null
     ok "agentgateway ready (http://localhost:4000/v1, key: AGENTGATEWAY_ADMIN_KEY in k3s/.secrets)"
-}
-
-# Route a model through agentgateway: requests with "model": MODEL_NAME go to its predictor.
-agentgateway_route() {
-    kubectl apply -f - >/dev/null <<EOF
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: ${MODEL_NAME}
-  namespace: models
-spec:
-  parentRefs:
-    - { group: gateway.networking.k8s.io, kind: Gateway, name: ai-gateway, namespace: ai-gateway, sectionName: http }
-  rules:
-    - matches:
-        - headers:
-            - { name: X-Gateway-Base-Model-Name, type: Exact, value: ${MODEL_NAME} }
-      timeouts: { request: 600s }
-      backendRefs:
-        - { kind: Service, name: ${MODEL_NAME}-predictor, port: 80 }
-EOF
 }
 
 # Install the selected gateway and remove the other one.
@@ -447,84 +489,57 @@ install_gateway() {
     esac
 }
 
+# Download the weights into the PVC once (manifests/model/weights.yaml); skipped when
+# that model's download Job has already succeeded.
+model_weights() {
+    local job="${MODEL_NAME}-download"
+    if [[ "$(kubectl -n models get job "${job}" -o jsonpath='{.status.succeeded}' 2>/dev/null)" == "1" ]]; then
+        ok "weights of ${MODEL_ID} already downloaded (pvc ${MODEL_NAME}-weights)"
+        return
+    fi
+    kubectl -n models delete job "${job}" --ignore-not-found >/dev/null   # failed earlier: start again
+    render "${DIR}/manifests/model/weights.yaml" | kubectl apply -f - >/dev/null
+    info "downloading ${MODEL_ID} into pvc ${MODEL_NAME}-weights (${MODEL_STORAGE})..."
+    kubectl -n models wait "job/${job}" --for=condition=Complete --timeout=60m >/dev/null \
+        || die "download failed: kubectl -n models logs job/${job}"
+    ok "weights of ${MODEL_ID} downloaded"
+}
+
+# Deploy the model from manifests/model/: an InferenceService or an LLMInferenceService.
+# With agentgateway the model also gets an HTTPRoute (for an LLMInferenceService: through
+# KServe's EPP scheduler and InferencePool).
 install_model() {
-    step "Model ${MODEL_NAME} (KServe InferenceService)"
+    local t="${DIR}/manifests/model" other
+    step "Model ${MODEL_NAME} (${MODEL_KIND}, ${MODEL_CPU} CPU, ${MODEL_MEMORY})"
     ns_apply models
-    # The storage initializer downloads hf:// weights; it needs the proxy, which KServe
-    # only takes from a ClusterStorageContainer (not from the model container's env).
-    kubectl apply -f - >/dev/null <<EOF
-apiVersion: serving.kserve.io/v1alpha1
-kind: ClusterStorageContainer
-metadata:
-  name: hf-proxy
-spec:
-  workloadType: initContainer
-  supportedUriFormats: [{ prefix: "hf://" }]
-  container:
-    name: storage-initializer
-    image: kserve/storage-initializer:${KSERVE_VERSION}
-    resources:
-      requests: { cpu: 100m, memory: 512Mi }
-      limits:   { cpu: "2", memory: 4Gi }
-    env:
-      - { name: HTTPS_PROXY, value: "${HTTPS_PROXY_URL}" }
-      - { name: HTTP_PROXY,  value: "${HTTP_PROXY_URL}" }
-      - { name: https_proxy, value: "${HTTPS_PROXY_URL}" }
-      - { name: http_proxy,  value: "${HTTP_PROXY_URL}" }
-      - { name: NO_PROXY,    value: "${NO_PROXY_LIST}" }
-      - { name: no_proxy,    value: "${NO_PROXY_LIST}" }
-      - { name: STORAGE_IGNORE_PATTERNS, value: '["original/*"]' }
-      - { name: HF_HUB_ENABLE_HF_TRANSFER, value: "0" }
-EOF
-    kubectl apply -f - >/dev/null <<EOF
-apiVersion: serving.kserve.io/v1beta1
-kind: InferenceService
-metadata:
-  name: ${MODEL_NAME}
-  namespace: models
-  annotations:
-    serving.kserve.io/deploymentMode: Standard
-    serving.kserve.io/autoscalerClass: none
-spec:
-  predictor:
-    minReplicas: 1
-    maxReplicas: 1
-    deploymentStrategy: { type: Recreate }      # one node: no room for a second copy
-    storageContainerName: hf-proxy
-    containers:
-      - name: kserve-container                  # KServe requires this name
-        image: ${MODEL_IMAGE}
-        args: ["serve"]                         # entrypoint: python3 -m inference_runtime.cli
-        env:
-          - { name: STORAGE_URI, value: "hf://${MODEL_ID}" }   # KServe downloads to /mnt/models
-          - { name: INFERENCE_MODEL_ID, value: "${MODEL_ID}" }
-          - { name: HF_HUB_OFFLINE, value: "1" }
-          - { name: VLLM_NO_USAGE_STATS, value: "1" }
-          - { name: VLLM_CPU_KVCACHE_SPACE, value: "${MODEL_KV_CACHE_GB}" }
-          - name: INFERENCE_ENGINE_ARGS
-            value: '{"model":"/mnt/models","served-model-name":"${MODEL_NAME}","max-model-len":"auto","enable-auto-tool-choice":true,"tool-call-parser":"${MODEL_TOOL_PARSER}"}'
-        ports:
-          - { name: http, containerPort: 8000, protocol: TCP }
-        startupProbe:   { httpGet: { path: /health, port: 8000 }, periodSeconds: 10, failureThreshold: 180 }
-        readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 10, timeoutSeconds: 5 }
-        livenessProbe:  { httpGet: { path: /health, port: 8000 }, periodSeconds: 30, timeoutSeconds: 10 }
-        resources:
-          requests: { cpu: "${MODEL_CPU}", memory: ${MODEL_MEMORY} }
-          limits:   { cpu: "${MODEL_CPU}", memory: ${MODEL_MEMORY} }
-        securityContext:
-          runAsUser: 1001
-          runAsGroup: 0
-          allowPrivilegeEscalation: false
-          capabilities: { add: ["SYS_NICE"] }    # lets vLLM bind memory to its NUMA node
-        volumeMounts:
-          - { name: dshm, mountPath: /dev/shm }
-    volumes:
-      - name: dshm
-        emptyDir: { medium: Memory, sizeLimit: 8Gi }
-EOF
-    info "downloading ${MODEL_ID} and loading it (first time: several minutes)..."
-    kubectl -n models wait "isvc/${MODEL_NAME}" --for=condition=Ready --timeout=45m >/dev/null
-    [[ "${GATEWAY}" == "agentgateway" ]] && agentgateway_route
+    if [[ "${MODEL_KIND}" == "llminferenceservice" ]]; then other=isvc; else other=llminferenceservice; fi
+    kubectl -n models delete "${other}" "${MODEL_NAME}" --ignore-not-found >/dev/null 2>&1 || true
+    if [[ "${GATEWAY}" != "agentgateway" ]]; then
+        kubectl -n models delete httproute "${MODEL_NAME}" --ignore-not-found >/dev/null 2>&1 || true
+    fi
+    model_weights
+    if [[ "${MODEL_KIND}" == "inferenceservice" ]]; then
+        render "${t}/inferenceservice.yaml" | kubectl apply -f - >/dev/null
+        [[ "${GATEWAY}" == "agentgateway" ]] && render "${t}/inferenceservice-route.yaml" | kubectl apply -f - >/dev/null
+    elif [[ "${GATEWAY}" == "agentgateway" ]]; then
+        # The base template plus the scheduler; the route must exist before the service.
+        render "${t}/llminferenceservice-epp.yaml" | python3 -I -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+print(yaml.safe_dump(docs[1]))' | kubectl apply -f - >/dev/null
+        { render "${t}/llminferenceservice.yaml"; echo "---"; render "${t}/llminferenceservice-epp.yaml"; } | python3 -I -c '
+import sys, yaml
+base, extra = [d for d in yaml.safe_load_all(sys.stdin) if d][:2]
+def merge(a, b):
+    for k, v in b.items():
+        a[k] = merge(a[k], v) if isinstance(v, dict) and isinstance(a.get(k), dict) else v
+    return a
+print(yaml.safe_dump(merge(base, extra)))' | kubectl apply -f - >/dev/null
+    else
+        render "${t}/llminferenceservice.yaml" | kubectl apply -f - >/dev/null
+    fi
+    info "loading ${MODEL_ID}..."
+    kubectl -n models wait "$(model_resource)/${MODEL_NAME}" --for=condition=Ready --timeout=45m >/dev/null
     ok "${MODEL_NAME} ready ($(model_url), via ${GATEWAY})"
 }
 
@@ -568,8 +583,9 @@ install:
   substrate:
     repository: oci://ghcr.io/kagent-dev/substrate/helm/
     version: "${SUBSTRATE_VERSION}"
+    valuesFiles: [substrate-values.yaml]
   atelet:
-    valuesFiles: [atelet-values.yaml]
+    valuesFiles: [substrate-values.yaml, atelet-values.yaml]
 EOF
     # kagent has its own key on either gateway; the installer reads it as OPENAI_API_KEY.
     local key
@@ -614,9 +630,26 @@ cmd_install() {
     summary
 }
 
+# validate and status check what is deployed, which may differ from config.yaml
+# (e.g. after GATEWAY=agentgateway ./k3s/atk-lite.sh install).
+use_deployed() {
+    local g=""
+    if helm -n litellm status litellm >/dev/null 2>&1; then g=litellm
+    elif helm -n agentgateway-system status agentgateway >/dev/null 2>&1; then g=agentgateway; fi
+    if [[ -n "${g}" && "${g}" != "${GATEWAY}" ]]; then
+        warn "config.yaml says gateway ${GATEWAY}, the cluster runs ${g}; using ${g}"
+        GATEWAY="${g}"
+    fi
+    DEPLOY_MODEL=false
+    if kubectl -n models get isvc "${MODEL_NAME}" >/dev/null 2>&1; then DEPLOY_MODEL=true; MODEL_KIND=inferenceservice
+    elif kubectl -n models get llminferenceservice "${MODEL_NAME}" >/dev/null 2>&1; then DEPLOY_MODEL=true; MODEL_KIND=llminferenceservice; fi
+    info "gateway: ${GATEWAY}, model: ${MODEL_NAME} (${MODEL_KIND}), deployed: ${DEPLOY_MODEL}"
+}
+
 cmd_status() {
+    use_deployed
     kubectl get nodes -o wide
-    echo; kubectl get isvc -A
+    echo; kubectl get isvc,llminferenceservice -A 2>/dev/null || kubectl get isvc -A
     echo; kubectl get agents -A 2>/dev/null || true
     echo; kubectl get pods -A
 }
@@ -632,15 +665,28 @@ gateway_chat() {   # gateway_chat [KEY]
         -d "{\"model\": \"${MODEL_NAME}\", \"max_tokens\": 16, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with the single word: ready\"}]}" \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
 }
+gateway_code() {   # gateway_code [KEY] -> HTTP status of a chat request (no KEY: no Authorization header)
+    local auth=()
+    [[ -n "${1:-}" ]] && auth=(-H "Authorization: Bearer $1")
+    curl -s --noproxy '*' --max-time 30 -o /dev/null -w '%{http_code}' "${auth[@]}" \
+        -H 'Content-Type: application/json' -d "{\"model\": \"${MODEL_NAME}\", \"messages\": []}" \
+        http://127.0.0.1:4000/v1/chat/completions
+}
 
 cmd_validate() {
-    local failed=0 sid
+    local failed=0 sid answer
     check() { if "$@" >/dev/null 2>&1; then ok "${CHECK}"; else warn "FAIL: ${CHECK}"; failed=$(( failed + 1 )); fi; }
+    use_deployed
     CHECK="node ready"; check kubectl wait --for=condition=Ready node --all --timeout=10s
     CHECK="postgres ready"; check kubectl -n postgres wait cluster/postgres --for=condition=Ready --timeout=10s
-    CHECK="${GATEWAY} rejects a wrong API key"; check test "$(gateway_chat sk-wrong 2>/dev/null)" = ""
+    CHECK="${GATEWAY} returns 401 without a key"; check test "$(gateway_code)" = 401
+    CHECK="${GATEWAY} returns 401 for a wrong key"; check test "$(gateway_code sk-wrong)" = 401
+    CHECK="kagent points at ${GATEWAY} ($(gateway_url))"
+    check test "$(kubectl -n kagent get modelconfig default-model-config -o jsonpath='{.spec.openAI.baseUrl}')" = "$(gateway_url)"
+    CHECK="${GATEWAY} accepts kagent's key"
+    check test "$(gateway_code "$(kubectl -n kagent get secret kagent-openai -o jsonpath='{.data.OPENAI_API_KEY}' | base64 -d)")" != 401
     if [[ "${DEPLOY_MODEL}" == "true" ]]; then
-        CHECK="model ${MODEL_NAME} ready"; check kubectl -n models wait "isvc/${MODEL_NAME}" --for=condition=Ready --timeout=10s
+        CHECK="model ${MODEL_NAME} ready"; check kubectl -n models wait "$(model_resource)/${MODEL_NAME}" --for=condition=Ready --timeout=10s
         CHECK="chat completion through ${GATEWAY} on localhost:4000 (${MODEL_NAME})"
         check gateway_chat
     else
@@ -648,11 +694,17 @@ cmd_validate() {
     fi
     CHECK="kagent agent 'assistant' ready"; check kubectl -n kagent wait agent/assistant --for=condition=Ready --timeout=10m
     [[ "${DEPLOY_MODEL}" == "true" ]] || { (( failed == 0 )) || die "${failed} check(s) failed"; ok "All checks passed"; return; }
-    CHECK="prompt to the kagent agent 'assistant'"
+    CHECK="kagent session for 'assistant'"
     sid="$(kagent agent session create --agent assistant -o json 2>/dev/null \
-        | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' 2>/dev/null || true)"
+        | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("session",d)["id"])' 2>/dev/null || true)"
     check test -n "${sid}"
-    [[ -n "${sid}" ]] && kagent agent invoke --session "${sid}" --task "In one sentence: what is a NUMA node?" || true
+    if [[ -n "${sid}" ]]; then
+        CHECK="prompt to the kagent agent 'assistant' (through its sandbox and ${GATEWAY})"
+        answer="$(kagent agent invoke --session "${sid}" --task "In one sentence: what is a NUMA node?" 2>&1 \
+            | sed '/<think>/,/<\/think>/d' | grep -v '^\s*$' | tail -3 || true)"
+        echo "    ${answer}"
+        check test -n "${answer}" -a "${answer#*rror}" = "${answer}"
+    fi
     (( failed == 0 )) || die "${failed} check(s) failed"
     ok "All checks passed"
 }

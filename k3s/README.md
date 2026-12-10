@@ -6,7 +6,7 @@ A single-node Kubernetes setup: [K3s](https://k3s.io), [KServe](https://kserve.g
 browser ─► kagent UI :8080 ─► kagent (agents in Substrate gVisor sandboxes)
                                   │ OpenAI API, own LiteLLM key
                                   ▼
-client  ─► gateway :4000 ───────► KServe InferenceService iim-qwen3-4b (IIM, vLLM on Xeon)
+client  ─► gateway :4000 ───────► KServe InferenceService or LLMInferenceService iim-qwen3-4b (IIM, vLLM on Xeon)
            LiteLLM or agentgateway
               │
               ▼
@@ -22,7 +22,7 @@ client  ─► gateway :4000 ───────► KServe InferenceService ii
 | CloudNativePG | operator 1.31.0 (chart 0.30.0) + `cluster` chart 0.9.0 | Helm `cnpg/cloudnative-pg`, `cnpg/cluster` | `cnpg-system`, `postgres` |
 | LiteLLM (`GATEWAY=litellm`) | 1.113.1, `LITELLM_RUST_FIRST=true` | Helm `oci://ghcr.io/berriai/litellm/chart/litellm` | `litellm` |
 | agentgateway (`GATEWAY=agentgateway`) | 1.8.1, Gateway API v1.7.0 | Helm `oci://cr.agentgateway.dev/charts/agentgateway` | `agentgateway-system`, `ai-gateway` |
-| Model | `iim-qwen3-4b` (IIM image) | InferenceService | `models` |
+| Model | `iim-qwen3-4b` (IIM image), weights in a PVC | InferenceService or LLMInferenceService (`model.kind`) | `models` |
 | kagent + Substrate | 1.0.1 + 1.0.1 | `kagent install` CLI (runs the kagent and Substrate Helm charts) | `kagent`, `ate-system`, `podcertificate-controller-system` |
 
 ## Prerequisites
@@ -39,7 +39,26 @@ vi k3s/config.yaml          # gateway, model, proxy, versions
 ./k3s/atk-lite.sh validate  # chat through the gateway, then a prompt to the kagent agent
 ```
 
-Environment variables override `config.yaml` (`GATEWAY`, `DEPLOY_MODEL`, `MODEL_NAME`, `KAGENT_VERSION`, …). To install the platform first and the model later: `DEPLOY_MODEL=false ./k3s/atk-lite.sh install`, then `./k3s/atk-lite.sh install` again.
+Environment variables override `config.yaml` (`GATEWAY`, `DEPLOY_MODEL`, `MODEL_ID`, `MODEL_KIND`, `MODEL_CPU`, `MODEL_MEMORY`, `KAGENT_VERSION`, …). To install the platform first and the model later: `DEPLOY_MODEL=false ./k3s/atk-lite.sh install`, then `./k3s/atk-lite.sh install` again.
+
+### Models
+
+The model comes from a fixed template in `manifests/model/`; only the model, CPU and memory change:
+
+```bash
+DEPLOY_MODEL=true ./k3s/atk-lite.sh install                                     # what config.yaml says
+MODEL_KIND=llminferenceservice ./k3s/atk-lite.sh install                         # the other KServe kind
+MODEL_ID=Qwen/Qwen3-8B MODEL_CPU=48 MODEL_MEMORY=64Gi ./k3s/atk-lite.sh install  # another model and size
+```
+
+The name and IIM image follow from the Hugging Face id (`Qwen/Qwen3-8B` → `iim-qwen3-8b`, `docker.io/intel/inference-xeon-qwen-qwen3-8b:0.1.0`) unless `model.name` / `model.image` are set. The weights are downloaded once into the PVC `<name>-weights` (`model.storage`) and mounted read-only at `/mnt/models`, so restarts and kind or gateway switches do not download again.
+
+| `model.kind` | LiteLLM | agentgateway |
+|---|---|---|
+| `inferenceservice` | Service `<name>-predictor` | HTTPRoute to `<name>-predictor` |
+| `llminferenceservice` | Service `<name>-kserve-workload-svc:8000`, no router | KServe's EPP scheduler and InferencePool `<name>-inference-pool`, our HTTPRoute to the pool |
+
+With `llminferenceservice`, the install adds KServe's LLMInferenceService controller and presets (`kserve-llmisvc-*`, `kserve-runtime-configs`) and turns on agentgateway's Inference Extension.
 
 `atk-lite.sh` first stops the Docker stack (`docker/agent-toolkit.sh down`; its data stays) so the two do not compete for ports and CPU. It is idempotent: run it again after changing `config.yaml`.
 
@@ -65,7 +84,7 @@ To switch, change `gateway` and run `./k3s/atk-lite.sh install` again. It remove
 
 ## How the pieces fit
 
-- **Model.** KServe's storage initializer downloads `hf://Qwen/Qwen3-4B` into `/mnt/models` (through the proxy, via the `hf-proxy` ClusterStorageContainer). The IIM launcher then serves it with the image's tuned profile. It is reachable in the cluster at `http://iim-qwen3-4b-predictor.models.svc.cluster.local/v1`.
+- **Model.** A one-time Job downloads `hf://Qwen/Qwen3-4B` (through the proxy) into the PVC `iim-qwen3-4b-weights`. KServe mounts it at `/mnt/models` and the IIM launcher serves it with the image's tuned profile, at `http://iim-qwen3-4b-predictor.models.svc.cluster.local/v1` (InferenceService) or `http://iim-qwen3-4b-kserve-workload-svc.models.svc.cluster.local:8000/v1` (LLMInferenceService).
 - **LiteLLM** routes `iim-qwen3-4b` (and the alias `Qwen/Qwen3-4B`) to that URL, and keeps keys and spend in Postgres. With `LITELLM_RUST_FIRST=true`, a Rust gateway takes the requests first. In 1.113.1 it answers `POST /v1/messages` itself and hands every other route, including `/v1/chat/completions`, to the Python proxy.
 - **kagent** uses LiteLLM as its OpenAI provider (`default-model-config`), with its own LiteLLM virtual key (alias `kagent`). Agents run in Substrate's gVisor sandboxes, which can only reach the URLs their egress policy allows. The model URL is allowed automatically; use full DNS names (`*.svc.cluster.local`). Agents cannot use the corporate proxy; LiteLLM makes any internet calls.
 - **PostgreSQL.** One CloudNativePG cluster `postgres` (service `postgres-rw.postgres.svc.cluster.local`). The `litellm` database belongs to LiteLLM. The `kagent` database holds kagent's and Substrate's schemas, each with an owner and a read/write login, created with each project's own `setup.sql`.
@@ -98,6 +117,8 @@ Each running agent gets its own sandbox (1 CPU, 1 GiB by default; `config.runtim
 | `values/cnpg-cluster.yaml` | PostgreSQL cluster, role and databases |
 | `values/litellm.yaml` | LiteLLM chart values (routes are generated into `values/litellm-models.yaml`) |
 | `kagent/kagent-values.yaml` | kagent chart values (`installer.yaml`, `model-values.yaml` and `atelet-values.yaml` are generated) |
+| `manifests/model/` | Model templates: `weights.yaml` (PVC + download Job), `inferenceservice.yaml` (+ `-route.yaml`), `llminferenceservice.yaml` (+ `-epp.yaml`) |
+| `kagent/substrate-values.yaml` | Substrate CPU limits |
 | `manifests/test-agent.yaml` | The `assistant` agent |
 | `.secrets` | Generated passwords and keys (mode 600, git-ignored); kept across runs |
 

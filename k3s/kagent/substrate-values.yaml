@@ -1,0 +1,21 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Substrate and atelet chart values: lower CPU limits for a single node (chart defaults:
+# 2 CPU for the API, proxies and atelet). Requests and memory stay at the chart defaults.
+# Idle use is 1-26m CPU per container; not yet load-tested with running agents.
+ateApi:
+  resources: { limits: { cpu: "1" } }
+ateController:
+  resources: { limits: { cpu: 250m } }
+atenetRouter:
+  agentgateway:
+    resources: { limits: { cpu: "1" } }
+atenetEgress:
+  agentgateway:
+    resources: { limits: { cpu: "1" } }
+credentialProvider:
+  resources: { limits: { cpu: 250m } }
+rustfs:
+  resources: { limits: { cpu: 500m } }
+atelet:
+  resources: { limits: { cpu: "1" } }

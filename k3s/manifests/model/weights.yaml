@@ -1,0 +1,45 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# The model's weights, downloaded once into a PVC (K3s local-path). Both model kinds mount
+# it read-only at /mnt/models (pvc://${MODEL_NAME}-weights), so restarts do not download again.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${MODEL_NAME}-weights
+  namespace: models
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: { storage: ${MODEL_STORAGE} }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${MODEL_NAME}-download
+  namespace: models
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: download
+          image: kserve/storage-initializer:${KSERVE_VERSION}
+          args: ["hf://${MODEL_ID}", "/mnt/models"]
+          env:
+            - { name: HTTPS_PROXY, value: "${HTTPS_PROXY_URL}" }
+            - { name: HTTP_PROXY,  value: "${HTTP_PROXY_URL}" }
+            - { name: https_proxy, value: "${HTTPS_PROXY_URL}" }
+            - { name: http_proxy,  value: "${HTTP_PROXY_URL}" }
+            - { name: NO_PROXY,    value: "${NO_PROXY_LIST}" }
+            - { name: no_proxy,    value: "${NO_PROXY_LIST}" }
+            - { name: STORAGE_IGNORE_PATTERNS, value: '["original/*"]' }
+            - { name: HF_HUB_ENABLE_HF_TRANSFER, value: "0" }
+          resources:
+            requests: { cpu: "1", memory: 4Gi }
+            limits:   { cpu: "4", memory: 16Gi }
+          volumeMounts:
+            - { name: weights, mountPath: /mnt/models }
+      volumes:
+        - name: weights
+          persistentVolumeClaim: { claimName: ${MODEL_NAME}-weights }

@@ -12,6 +12,20 @@ config:
   runtimeDefaults:
     cpu: "1"
     memory: 1Gi
+# UI and controller CPU, measured through the UI (1 / 5 / 20 users sending requests
+# back to back): UI 0.12 / 0.47 / 0.65 CPU, controller 0.09 / 0.37 / 0.70 CPU. Below a
+# 1 CPU (UI) or 2 CPU (controller) limit, latency rises from throttling. These equal
+# the chart defaults; pinned here so a chart update does not change them.
+controller:
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits:   { cpu: "2", memory: 512Mi }
+kagent-tools:
+  tools:
+    resources: { limits: { cpu: 500m } }   # chart default 1; used only by agent tool calls
 ui:
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits:   { cpu: "1", memory: 1Gi }
   service:
     type: LoadBalancer                # K3s ServiceLB: host port 8080
