@@ -1,0 +1,39 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Settings for atk-lite.sh. An environment variable overrides a setting, e.g.
+# DEPLOY_MODEL=false or GATEWAY=agentgateway. Secrets are generated into k3s/.secrets.
+
+gateway: litellm                # litellm | agentgateway; rerun to switch
+
+model:
+  deploy: true
+  name: iim-qwen3-4b
+  id: Qwen/Qwen3-4B
+  image: docker.io/intel/inference-xeon-qwen-qwen3-4b:0.1.0
+  tool_parser: hermes
+  cpu: 32
+  memory: 40Gi                  # includes 8Gi /dev/shm
+  kv_cache_gb: 16
+
+litellm:
+  rust_first: true
+
+proxy:                          # empty: taken from the environment
+  http: ""
+  https: ""
+  no_proxy: ""
+
+dockerhub_from_docker_config: true   # reuse the login in ~/.docker/config.json
+
+versions:
+  k3s: v1.37.3+k3s1
+  helm: v4.3.3
+  cert_manager: v1.21.3
+  kserve: v0.21.0
+  cnpg_operator_chart: 0.30.0   # operator 1.31.0
+  cnpg_cluster_chart: 0.9.0
+  litellm: 1.113.1
+  kagent: 1.0.1
+  substrate: 1.0.1
+  agentgateway: 1.8.1
+  gateway_api: v1.7.0

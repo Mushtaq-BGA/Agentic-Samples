@@ -2,3 +2,4 @@
 kagent/atelet-values.yaml
 kagent/model-values.yaml
 values/litellm-models.yaml
+kagent/installer.yaml

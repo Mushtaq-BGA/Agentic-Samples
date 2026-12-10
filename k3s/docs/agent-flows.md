@@ -1,8 +1,8 @@
 # Agent flow and agent security flow
 
 How a prompt travels through the K3s stack, and what is checked at each step.
-The model gateway is either **LiteLLM** or **agentgateway**: set `GATEWAY` in
-`config.env` and run `./k3s/install.sh` again to switch.
+The model gateway is either **LiteLLM** or **agentgateway**: set `gateway` in
+`config.yaml` and run `./k3s/atk-lite.sh install` again to switch.
 
 ## 1. Agent flow
 

@@ -1,6 +1,6 @@
-# Intel® Agent Toolkit — K3s
+# Agent Toolkit Lite (K3s)
 
-A single-node Kubernetes setup: [K3s](https://k3s.io), [KServe](https://kserve.github.io) for the model, [CloudNativePG](https://cloudnative-pg.io) for PostgreSQL, a model gateway ([LiteLLM](https://github.com/BerriAI/litellm) or [agentgateway](https://agentgateway.dev), your choice), and [kagent](https://kagent.dev) for agents. Everything except K3s is installed from Helm charts by one script.
+A single-node Kubernetes setup: [K3s](https://k3s.io), [KServe](https://kserve.github.io) for the model, [CloudNativePG](https://cloudnative-pg.io) for PostgreSQL, a model gateway ([LiteLLM](https://github.com/BerriAI/litellm) or [agentgateway](https://agentgateway.dev), your choice), and [kagent](https://kagent.dev) for agents. Everything except K3s is installed from Helm charts by one script, `atk-lite.sh`.
 
 ```
 browser ─► kagent UI :8080 ─► kagent (agents in Substrate gVisor sandboxes)
@@ -16,31 +16,32 @@ client  ─► gateway :4000 ───────► KServe InferenceService ii
 | Component | Version | Installed as | Namespace |
 |---|---|---|---|
 | K3s | v1.37.3+k3s1 | get.k3s.io (Traefik off) | — |
+| Helm | v4.3.3 | get-helm-4 | — |
 | cert-manager | v1.21.3 | Helm `oci://quay.io/jetstack/charts/cert-manager` | `cert-manager` |
 | KServe | v0.21.0, Standard mode (no Knative/Istio) | Helm `kserve-crd`, `kserve-resources` | `kserve` |
 | CloudNativePG | operator 1.31.0 (chart 0.30.0) + `cluster` chart 0.9.0 | Helm `cnpg/cloudnative-pg`, `cnpg/cluster` | `cnpg-system`, `postgres` |
 | LiteLLM (`GATEWAY=litellm`) | 1.113.1, `LITELLM_RUST_FIRST=true` | Helm `oci://ghcr.io/berriai/litellm/chart/litellm` | `litellm` |
-| agentgateway (`GATEWAY=agentgateway`) | 1.8.1, Gateway API v1.6.1 | Helm `oci://cr.agentgateway.dev/charts/agentgateway` | `agentgateway-system`, `ai-gateway` |
+| agentgateway (`GATEWAY=agentgateway`) | 1.8.1, Gateway API v1.7.0 | Helm `oci://cr.agentgateway.dev/charts/agentgateway` | `agentgateway-system`, `ai-gateway` |
 | Model | `iim-qwen3-4b` (IIM image) | InferenceService | `models` |
-| kagent + Substrate | 1.0.1 + 1.0.0 | `kagent install` CLI (runs the kagent and Substrate Helm charts) | `kagent`, `ate-system`, `podcertificate-controller-system` |
+| kagent + Substrate | 1.0.1 + 1.0.1 | `kagent install` CLI (runs the kagent and Substrate Helm charts) | `kagent`, `ate-system`, `podcertificate-controller-system` |
 
 ## Prerequisites
 
-- Ubuntu with `sudo`, `curl`, `openssl`, `python3`; Linux 5.12+ with cgroup v2 (gVisor sandboxes).
-- Enough memory for the model (`MODEL_MEMORY`, 40 GiB by default) plus about 6 GiB for the platform.
+- Ubuntu with `sudo`, `curl`, `openssl`, `python3` with PyYAML; Linux 5.12+ with cgroup v2 (gVisor sandboxes).
+- Enough memory for the model (`model.memory`, 40 GiB by default) plus about 6 GiB for the platform.
 - Optional: a Docker Hub login in `~/.docker/config.json` (`docker login`). It is reused for K3s image pulls and avoids Docker Hub's anonymous rate limit.
 
 ## Install
 
 ```bash
-vi k3s/config.env          # versions, proxy, model, CPU/memory
-./k3s/install.sh           # asks once, then installs everything (-y: no prompt)
-./k3s/install.sh validate  # chat through the gateway, then a prompt to the kagent agent
+vi k3s/config.yaml          # gateway, model, proxy, versions
+./k3s/atk-lite.sh install   # asks once, then installs everything (-y: no prompt)
+./k3s/atk-lite.sh validate  # chat through the gateway, then a prompt to the kagent agent
 ```
 
-To install the platform first and the model later: `DEPLOY_MODEL=false ./k3s/install.sh`, then `./k3s/install.sh` again.
+Environment variables override `config.yaml` (`GATEWAY`, `DEPLOY_MODEL`, `MODEL_NAME`, `KAGENT_VERSION`, …). To install the platform first and the model later: `DEPLOY_MODEL=false ./k3s/atk-lite.sh install`, then `./k3s/atk-lite.sh install` again.
 
-`install.sh` first stops the Docker stack (`docker/agent-toolkit.sh down`; its data stays) so the two do not compete for ports and CPU. It is idempotent: run it again after changing `config.env`.
+`atk-lite.sh` first stops the Docker stack (`docker/agent-toolkit.sh down`; its data stays) so the two do not compete for ports and CPU. It is idempotent: run it again after changing `config.yaml`.
 
 | Endpoint | Address |
 |---|---|
@@ -53,14 +54,14 @@ Both UIs use K3s's built-in load balancer on the host ports. Over SSH, forward 8
 
 ## Gateway: LiteLLM or agentgateway
 
-`GATEWAY` in `config.env` selects the model gateway. Both serve the OpenAI API on `http://localhost:4000/v1` and take `Authorization: Bearer <key>`, so clients and kagent only change their key.
+`gateway` in `config.yaml` selects the model gateway. Both serve the OpenAI API on `http://localhost:4000/v1` and take `Authorization: Bearer <key>`, so clients and kagent only change their key.
 
 | | `litellm` (default) | `agentgateway` |
 |---|---|---|
 | Keys | `LITELLM_MASTER_KEY`, plus a virtual key per client | `AGENTGATEWAY_ADMIN_KEY`; kagent has its own key |
 | Extras | Spend tracking, budgets, dashboard at `/ui` | Lightweight Rust proxy; routes by the `"model"` field of the request |
 
-To switch, change `GATEWAY` and run `./k3s/install.sh` again. It removes the other gateway (LiteLLM's database is kept) and points kagent at the new one. See [docs/agent-flows.md](docs/agent-flows.md) for the agent flow and the security checks at each step.
+To switch, change `gateway` and run `./k3s/atk-lite.sh install` again. It removes the other gateway (LiteLLM's database is kept) and points kagent at the new one. See [docs/agent-flows.md](docs/agent-flows.md) for the agent flow and the security checks at each step.
 
 ## How the pieces fit
 
@@ -92,16 +93,17 @@ Each running agent gets its own sandbox (1 CPU, 1 GiB by default; `config.runtim
 
 | File | Purpose |
 |---|---|
-| `config.env` | All settings |
-| `install.sh` | install, status, validate, uninstall |
+| `config.yaml` | All settings |
+| `atk-lite.sh` | install, status, validate, uninstall |
 | `values/cnpg-cluster.yaml` | PostgreSQL cluster, role and databases |
 | `values/litellm.yaml` | LiteLLM chart values (routes are generated into `values/litellm-models.yaml`) |
-| `kagent/config.yaml`, `kagent/kagent-values.yaml` | kagent CLI config and chart values (`model-values.yaml` and `atelet-values.yaml` are generated) |
+| `kagent/kagent-values.yaml` | kagent chart values (`installer.yaml`, `model-values.yaml` and `atelet-values.yaml` are generated) |
 | `manifests/test-agent.yaml` | The `assistant` agent |
 | `.secrets` | Generated passwords and keys (mode 600, git-ignored); kept across runs |
 
 ## Notes
 
+- PostgreSQL: CloudNativePG gives CONNECT only to a database's owner, so the script grants it to kagent's and Substrate's login users.
 - Substrate's certificate authorities expire after one year and are not renewed automatically. See the kagent Helm README ("Pod Certificates") for replacing them.
-- `install.sh uninstall` removes K3s and everything in it, including the database. `k3s/.secrets` stays.
+- `atk-lite.sh uninstall` removes K3s and everything in it, including the database. `k3s/.secrets` stays.
 - The model pod gets plain CPU and memory requests. NUMA pinning (kubelet static CPU manager) is not set up yet; the pod has `SYS_NICE` so vLLM can bind its memory.

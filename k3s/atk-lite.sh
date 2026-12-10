@@ -2,11 +2,11 @@
 # Copyright (C) 2025-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 # =============================================================================
-# Intel® Agent Toolkit — single-node K3s with KServe, CloudNativePG, a model gateway
-# (LiteLLM or agentgateway, see GATEWAY in config.env) and kagent
+# Agent Toolkit Lite — single-node K3s with KServe, CloudNativePG, a model gateway
+# (LiteLLM or agentgateway) and kagent. Settings: k3s/config.yaml
 #
-# Usage: ./k3s/install.sh [command] [-y]
-#   install      (default) stop the Docker stack, install or update everything
+# Usage: ./k3s/atk-lite.sh <command> [-y]
+#   install      install or update everything
 #   status       nodes, pods, model and endpoints
 #   validate     chat through LiteLLM, then a prompt to the kagent "assistant" agent
 #   uninstall    remove K3s and everything in it, including the database
@@ -17,8 +17,30 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(dirname "${DIR}")"
-# shellcheck source=config.env
-source "${DIR}/config.env"
+
+# config.yaml -> shell variables; an environment variable of the same name wins.
+load_config() {
+    python3 - "${DIR}/config.yaml" <<'EOF'
+import shlex, sys, yaml
+c = yaml.safe_load(open(sys.argv[1]))
+m, p = c["model"], c["proxy"]
+out = {
+    "GATEWAY": c["gateway"], "DEPLOY_MODEL": m["deploy"],
+    "MODEL_NAME": m["name"], "MODEL_ID": m["id"], "MODEL_IMAGE": m["image"],
+    "MODEL_TOOL_PARSER": m["tool_parser"], "MODEL_CPU": m["cpu"], "MODEL_MEMORY": m["memory"],
+    "MODEL_KV_CACHE_GB": m["kv_cache_gb"], "LITELLM_RUST_FIRST": c["litellm"]["rust_first"],
+    "HTTP_PROXY_URL": p["http"], "HTTPS_PROXY_URL": p["https"], "NO_PROXY_LIST": p["no_proxy"],
+    "DOCKERHUB_FROM_DOCKER_CONFIG": c["dockerhub_from_docker_config"],
+}
+out.update({f"{k.upper()}_VERSION": x for k, x in c["versions"].items()})
+for k, x in out.items():
+    x = str(x).lower() if isinstance(x, bool) else ("" if x is None else str(x))
+    print(f'[[ -n "${{{k}:-}}" ]] || {k}={shlex.quote(x)}')
+EOF
+}
+config="$(load_config)" || { echo "cannot read ${DIR}/config.yaml" >&2; exit 1; }
+eval "${config}"
+HF_TOKEN="${HF_TOKEN:-}"
 SECRETS_FILE="${DIR}/.secrets"
 export KUBECONFIG="${KUBECONFIG:-${HOME}/.kube/k3s.yaml}"
 export PATH="${HOME}/.local/bin:${PATH}"
@@ -115,7 +137,7 @@ registries_yaml() {
 install_k3s() {
     step "K3s ${K3S_VERSION}"
     local fresh=false
-    if command -v k3s >/dev/null && k3s --version | grep -q "${K3S_VERSION}"; then
+    if command -v k3s >/dev/null && grep -q "${K3S_VERSION}" <<<"$(k3s --version)"; then
         ok "K3s ${K3S_VERSION} already installed"
     else
         fresh=true
@@ -138,10 +160,10 @@ install_k3s() {
 }
 
 install_helm() {
-    step "Helm"
-    if ! command -v helm >/dev/null; then
-        curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 \
-            | sudo env HTTPS_PROXY="${HTTPS_PROXY_URL}" bash
+    step "Helm ${HELM_VERSION}"
+    if ! grep -q "^${HELM_VERSION}+" <<<"$(helm version --short 2>/dev/null)"; then
+        curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4 \
+            | sudo env HTTPS_PROXY="${HTTPS_PROXY_URL}" DESIRED_VERSION="${HELM_VERSION}" bash
     fi
     ok "helm $(helm version --short)"
 }
@@ -198,7 +220,7 @@ kagent_database() {
     curl -fsSL -o "${sql}/substrate.sql" \
         "https://raw.githubusercontent.com/kagent-dev/substrate/v${SUBSTRATE_VERSION}/pkg/postgressetup/setup.sql"
     # \getenv reads the passwords from the environment, so they are not on the psql command line.
-    kubectl -n postgres exec -i postgres-1 -c postgres -- env \
+    kubectl -n postgres exec -i postgres-1 -c postgres -- env PGOPTIONS="-c client_min_messages=warning" \
         "KAGENT_OWNER_PASSWORD=$(secret_get KAGENT_OWNER_PASSWORD)" \
         "KAGENT_READWRITE_PASSWORD=$(secret_get KAGENT_READWRITE_PASSWORD)" \
         psql -d kagent --no-psqlrc --set=ON_ERROR_STOP=1 --single-transaction \
@@ -208,7 +230,7 @@ kagent_database() {
         --command='\getenv kagent_owner_password KAGENT_OWNER_PASSWORD' \
         --command='\getenv kagent_readwrite_password KAGENT_READWRITE_PASSWORD' \
         --file=/dev/stdin < "${sql}/kagent.sql" >/dev/null
-    kubectl -n postgres exec -i postgres-1 -c postgres -- env \
+    kubectl -n postgres exec -i postgres-1 -c postgres -- env PGOPTIONS="-c client_min_messages=warning" \
         "SUBSTRATE_OWNER_PASSWORD=$(secret_get SUBSTRATE_OWNER_PASSWORD)" \
         "SUBSTRATE_READWRITE_PASSWORD=$(secret_get SUBSTRATE_READWRITE_PASSWORD)" \
         psql -d kagent --no-psqlrc --set=ON_ERROR_STOP=1 --single-transaction \
@@ -219,6 +241,9 @@ kagent_database() {
         --command='\getenv substrate_readwrite_password SUBSTRATE_READWRITE_PASSWORD' \
         --file=/dev/stdin < "${sql}/substrate.sql" >/dev/null
     rm -rf "${sql}"
+    # CloudNativePG gives CONNECT only to a database's owner; the login users do not inherit roles.
+    kubectl -n postgres exec postgres-1 -c postgres -- psql -q -d kagent -c \
+        "GRANT CONNECT ON DATABASE kagent TO kagent_owner_user, kagent_readwrite_user, substrate_owner_user, substrate_readwrite_user"
 
     local db="postgres-rw.postgres.svc.cluster.local:5432/kagent?sslmode=disable"
     secret_apply kagent kagent-postgres-owner \
@@ -241,7 +266,7 @@ install_litellm() {
     # Encrypts credentials LiteLLM stores in its database: never change it afterwards.
     secret_apply litellm litellm-env "LITELLM_SALT_KEY=$(secret_get LITELLM_SALT_KEY)"
     cat > "${DIR}/values/litellm-models.yaml" <<EOF
-# Generated by install.sh from config.env — do not edit.
+# Generated by atk-lite.sh from config.yaml — do not edit.
 gateway:
   extraEnv:
     - { name: LITELLM_RUST_FIRST, value: "${LITELLM_RUST_FIRST}" }
@@ -418,7 +443,7 @@ install_gateway() {
                 helm -n litellm uninstall litellm >/dev/null
             fi
             install_agentgateway ;;
-        *) die "GATEWAY must be litellm or agentgateway (config.env)" ;;
+        *) die "GATEWAY must be litellm or agentgateway (config.yaml)" ;;
     esac
 }
 
@@ -505,7 +530,7 @@ EOF
 
 install_kagent_cli() {
     local bin="${HOME}/.local/bin/kagent" url
-    if [[ -x "${bin}" ]] && "${bin}" version 2>/dev/null | grep -q "${KAGENT_VERSION}"; then return; fi
+    if [[ -x "${bin}" ]] && grep -q "${KAGENT_VERSION}" <<<"$("${bin}" version 2>/dev/null)"; then return; fi
     url="https://github.com/kagent-dev/kagent/releases/download/v${KAGENT_VERSION}/kagent-linux-amd64"
     mkdir -p "$(dirname "${bin}")"
     curl -fsSL -o "${bin}.tmp" "${url}"
@@ -520,7 +545,7 @@ install_kagent() {
     kagent_database
     # Atelet pulls agent images itself, so it needs the proxy too.
     cat > "${DIR}/kagent/atelet-values.yaml" <<EOF
-# Generated by install.sh from config.env — do not edit.
+# Generated by atk-lite.sh from config.yaml — do not edit.
 atelet:
   extraEnv:
     - { name: HTTP_PROXY,  value: "${HTTP_PROXY_URL}" }
@@ -528,14 +553,30 @@ atelet:
     - { name: NO_PROXY,    value: "${NO_PROXY_LIST}" }
 EOF
     # Full DNS name: the sandboxes' egress policy only allows names, not IPs.
-    printf '# Generated by install.sh from config.env — do not edit.\nproviders:\n  openAI:\n    model: "%s"\n    config:\n      baseUrl: "%s"\n' \
+    printf '# Generated by atk-lite.sh from config.yaml — do not edit.\nproviders:\n  openAI:\n    model: "%s"\n    config:\n      baseUrl: "%s"\n' \
         "${MODEL_NAME}" "$(gateway_url)" > "${DIR}/kagent/model-values.yaml"
+    cat > "${DIR}/kagent/installer.yaml" <<EOF
+# Generated by atk-lite.sh from config.yaml — do not edit.
+connection:
+  namespace: kagent
+install:
+  defaultModelProvider: OpenAI
+  kagent:
+    repository: oci://ghcr.io/kagent-dev/kagent/helm/
+    version: "${KAGENT_VERSION}"
+    valuesFiles: [kagent-values.yaml, model-values.yaml]
+  substrate:
+    repository: oci://ghcr.io/kagent-dev/substrate/helm/
+    version: "${SUBSTRATE_VERSION}"
+  atelet:
+    valuesFiles: [atelet-values.yaml]
+EOF
     # kagent has its own key on either gateway; the installer reads it as OPENAI_API_KEY.
     local key
     if [[ "${GATEWAY}" == "litellm" ]]; then key="$(litellm_key kagent)"; else key="$(secret_get AGENTGATEWAY_KAGENT_KEY)"; fi
     # --profile minimal: none of the ten sample agents (each would be its own sandbox).
     OPENAI_API_KEY="${key}" kagent \
-        --config "${DIR}/kagent/config.yaml" install --skip-database-setup --profile minimal
+        --config "${DIR}/kagent/installer.yaml" install --skip-database-setup --profile minimal
     kubectl apply -f "${DIR}/manifests/test-agent.yaml" >/dev/null
     ok "kagent ready (UI: http://localhost:8080)"
 }
@@ -550,7 +591,7 @@ summary() {
     fi
     echo "  Model           : ${MODEL_NAME} → $(model_url)"
     echo "  kubectl         : export KUBECONFIG=${KUBECONFIG}"
-    echo "  Check           : ./k3s/install.sh validate"
+    echo "  Check           : ./k3s/atk-lite.sh validate"
 }
 
 # --- Commands --------------------------------------------------------------------
@@ -624,17 +665,20 @@ cmd_uninstall() {
     ok "K3s removed. k3s/.secrets is kept; start the Docker stack again with ./docker/agent-toolkit.sh up"
 }
 
+usage() { sed -n '/^# Usage/,/^# ====/{/^# ====/d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}"; }
+
 ARGS=()
 for arg in "$@"; do
     case "${arg}" in
         -y|--yes) YES=true ;;
-        -h|--help) sed -n '/^# Usage/,/^# ====/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
         *) ARGS+=("${arg}") ;;
     esac
 done
 set -- "${ARGS[@]+"${ARGS[@]}"}"
 
-case "${1:-install}" in
+case "${1:-}" in
+    "")        usage; exit 1 ;;
     install)   cmd_install ;;
     status)    cmd_status ;;
     validate)  cmd_validate ;;
