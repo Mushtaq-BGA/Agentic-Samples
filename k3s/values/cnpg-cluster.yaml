@@ -1,0 +1,29 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# CloudNativePG "cluster" chart: one PostgreSQL 16 instance shared by LiteLLM,
+# kagent and Substrate. Passwords come from Secrets created by install.sh.
+fullnameOverride: postgres            # services: postgres-rw / postgres-ro / postgres-r
+type: postgresql
+mode: standalone
+version:
+  postgresql: "16"
+cluster:
+  instances: 1                        # single node
+  storage:
+    size: 10Gi                        # K3s local-path
+  enableSuperuserAccess: true
+  superuserSecret: postgres-superuser # used only by install.sh for kagent's setup.sql
+  enablePDB: false
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits:   { memory: 2Gi }
+  roles:
+    - name: litellm
+      ensure: present
+      login: true
+      passwordSecret: { name: litellm-db }
+databases:
+  - name: litellm
+    owner: litellm
+  - name: kagent                      # schemas kagent + substrate, created by their setup.sql
+    owner: postgres

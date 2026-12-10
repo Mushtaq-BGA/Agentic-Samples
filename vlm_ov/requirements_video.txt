@@ -1,7 +1,0 @@
-# Requirements for InternVL3-1B Video Inference
-torch>=2.0.0
-torchvision>=0.15.0
-transformers>=4.37.2
-numpy
-pillow
-decord

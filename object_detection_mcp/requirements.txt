@@ -1,4 +1,0 @@
-fastmcp
-opencv-python
-supervision
-ultralytics

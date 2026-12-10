@@ -1,0 +1,15 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# A minimal agent for the smoke test (install.sh validate) and as a starting point.
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: assistant
+  namespace: kagent
+spec:
+  template:
+    inline:
+      modelConfig: { name: default-model-config }   # LiteLLM, from the kagent chart values
+      description: General assistant on the Intel® Agent Toolkit
+      systemPrompt: You are a concise, helpful assistant.
+  harnessRef: { name: kagent-default }

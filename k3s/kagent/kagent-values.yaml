@@ -1,0 +1,19 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# kagent chart values. The database Secrets use the chart's default names
+# (kagent-postgres-owner / kagent-postgres-readwrite), created by install.sh.
+providers:
+  openAI:
+    config:
+      baseUrl: http://litellm.litellm.svc.cluster.local:4000/v1   # full DNS name: required by the egress policy
+      apiFormat: chatCompletions      # the installer defaults to the Responses API
+harnesses:
+  codex:  { enabled: false }          # needs the OpenAI Responses API
+  claude: { enabled: false }          # needs an Anthropic model
+config:
+  runtimeDefaults:
+    cpu: "1"
+    memory: 1Gi
+ui:
+  service:
+    type: LoadBalancer                # K3s ServiceLB: host port 8080
