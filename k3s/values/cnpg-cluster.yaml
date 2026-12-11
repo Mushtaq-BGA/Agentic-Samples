@@ -16,6 +16,10 @@ cluster:
   resources:
     requests: { cpu: 250m, memory: 512Mi }
     limits:   { memory: 2Gi }
+  postgresql:
+    parameters:
+      # Default 100 runs out when Substrate's API servers reconnect after a K3s restart.
+      max_connections: "300"
   roles:
     - name: litellm
       ensure: present

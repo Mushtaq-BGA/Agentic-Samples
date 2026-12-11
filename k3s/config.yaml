@@ -25,6 +25,10 @@ proxy:                          # empty: taken from the environment
   https: ""
   no_proxy: ""
 
+cpu:
+  pinning: true                 # kubelet static CPU manager: the model gets its own physical cores
+  reserved_cores_per_numa: 2    # lowest cores (both threads) of each NUMA node stay with the OS and K3s
+
 dockerhub_from_docker_config: true   # reuse the login in ~/.docker/config.json
 
 versions:
