@@ -8,14 +8,18 @@ gateway: litellm                # litellm | agentgateway; rerun to switch
 model:                          # templates: manifests/model/
   deploy: true
   kind: inferenceservice        # inferenceservice | llminferenceservice
+  engine: iim                   # iim | vllm; container settings: manifests/model/engines/<engine>.yaml
   id: Qwen/Qwen3-4B             # Hugging Face id
   cpu: 32
   memory: 40Gi                  # includes 8Gi /dev/shm
   storage: 20Gi                 # PVC for the weights (downloaded once)
-  name: ""                      # empty: iim-<model>, e.g. iim-qwen3-4b
-  image: ""                     # empty: docker.io/intel/inference-xeon-<org>-<model>:0.1.0
+  name: ""                      # empty: <engine>-<model>, e.g. iim-qwen3-4b
+  image: ""                     # empty: the image: line of the engine file
   tool_parser: hermes
-  kv_cache_gb: 16
+  kv_cache_gb: 16               # per vLLM worker (one per tensor-parallel rank)
+  dedicated_cpus: true          # false: no CPU limit (Burstable), needed to span NUMA nodes
+  args: []                      # extra engine flags, e.g. ["--tensor-parallel-size=2", "--max-num-seqs=256"]
+  env: {}                       # extra container env, e.g. { VLLM_CPU_SGL_KERNEL: "0" }
 
 litellm:
   rust_first: true

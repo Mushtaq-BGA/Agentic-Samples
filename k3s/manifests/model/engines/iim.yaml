@@ -1,0 +1,16 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# model.engine: iim - Intel Inference Microservices image. The IIM launcher picks a tuned
+# vLLM profile for the CPU and takes vLLM flags through INFERENCE_ENGINE_ARGS.
+# atk-lite.sh merges this into the model container of inferenceservice.yaml or
+# llminferenceservice.yaml; model.args and model.env are added on top.
+image: docker.io/intel/inference-xeon-${MODEL_SLUG}:0.1.0     # default when model.image is empty
+command: ["python3", "-m", "inference_runtime.cli"]            # the image's entrypoint
+args: ["serve"]
+env:
+  - { name: INFERENCE_MODEL_ID, value: "${MODEL_ID}" }
+  - { name: VLLM_NO_USAGE_STATS, value: "1" }
+  - { name: VLLM_CPU_KVCACHE_SPACE, value: "${MODEL_KV_CACHE_GB}" }
+  - name: INFERENCE_ENGINE_ARGS
+    value: '{"model":"/mnt/models","served-model-name":"${MODEL_NAME}","max-model-len":"auto","enable-auto-tool-choice":true,"tool-call-parser":"${MODEL_TOOL_PARSER}"}'
+securityContext: { runAsUser: 1001, runAsGroup: 0 }

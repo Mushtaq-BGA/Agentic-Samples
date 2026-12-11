@@ -1,0 +1,19 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# model.engine: vllm - upstream vLLM CPU image, `vllm serve` with explicit flags.
+# Tuning flags (--tensor-parallel-size, --block-size, ...) go in model.args; with
+# tensor parallel across NUMA nodes set model.dedicated_cpus: false (see config.yaml).
+# atk-lite.sh merges this into the model container of inferenceservice.yaml or
+# llminferenceservice.yaml; model.args and model.env are added on top.
+image: public.ecr.aws/q9t5s3a7/vllm-cpu-release-repo:v0.28.0   # default when model.image is empty
+command: ["vllm", "serve", "/mnt/models"]
+args:
+  - --served-model-name=${MODEL_NAME}
+  - --port=8000
+  - --dtype=bfloat16
+  - --enable-auto-tool-choice
+  - --tool-call-parser=${MODEL_TOOL_PARSER}
+env:
+  - { name: VLLM_NO_USAGE_STATS, value: "1" }
+  - { name: VLLM_CPU_KVCACHE_SPACE, value: "${MODEL_KV_CACHE_GB}" }
+securityContext: { runAsUser: 0, runAsGroup: 0 }               # the image runs as root (HOME=/root)

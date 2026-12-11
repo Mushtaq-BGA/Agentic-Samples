@@ -43,15 +43,38 @@ Environment variables override `config.yaml` (`GATEWAY`, `DEPLOY_MODEL`, `MODEL_
 
 ### Models
 
-The model comes from a fixed template in `manifests/model/`; only the model, CPU and memory change:
+The model comes from a fixed template in `manifests/model/` (one per `model.kind`) plus an engine file in `manifests/model/engines/` (`model.engine`) with the container's command, args and env:
 
 ```bash
 DEPLOY_MODEL=true ./k3s/atk-lite.sh install                                     # what config.yaml says
 MODEL_KIND=llminferenceservice ./k3s/atk-lite.sh install                         # the other KServe kind
 MODEL_ID=Qwen/Qwen3-8B MODEL_CPU=48 MODEL_MEMORY=64Gi ./k3s/atk-lite.sh install  # another model and size
+MODEL_ENGINE=vllm ./k3s/atk-lite.sh install                                      # upstream vLLM instead of IIM
 ```
 
-The name and IIM image follow from the Hugging Face id (`Qwen/Qwen3-8B` → `iim-qwen3-8b`, `docker.io/intel/inference-xeon-qwen-qwen3-8b:0.1.0`) unless `model.name` / `model.image` are set. The weights are downloaded once into the PVC `<name>-weights` (`model.storage`) and mounted read-only at `/mnt/models`, so restarts and kind or gateway switches do not download again.
+| `model.engine` | Image (default) | Server |
+|---|---|---|
+| `iim` | `docker.io/intel/inference-xeon-<org>-<model>:0.1.0` | IIM launcher; picks a tuned vLLM profile for the CPU |
+| `vllm` | `public.ecr.aws/q9t5s3a7/vllm-cpu-release-repo:v0.28.0` | `vllm serve /mnt/models` with the flags in `engines/vllm.yaml` |
+
+`model.args` adds engine flags and `model.env` adds container env on top of the engine file. Another engine is one more file in `engines/` (`image:`, `command:`, `args:`, `env:`, `securityContext:`). A model that spans NUMA nodes (vLLM `--tensor-parallel-size` = NUMA nodes) needs `model.dedicated_cpus: false`. With CPU pinning, the topology manager admits a Guaranteed pod only on one NUMA node, so the pod runs without a CPU limit and vLLM binds each rank to a node itself. For example, Gemma 4 12B on both sockets:
+
+```yaml
+model:
+  engine: vllm
+  id: google/gemma-4-12B-it
+  cpu: 8                        # request only; no limit with dedicated_cpus: false
+  memory: 160Gi
+  storage: 60Gi
+  kv_cache_gb: 40
+  dedicated_cpus: false
+  tool_parser: gemma4
+  args: ["--tensor-parallel-size=2", "--distributed-executor-backend=mp", "--block-size=128",
+         "--max-num-batched-tokens=2048", "--max-num-seqs=256", "--trust-remote-code", "--language-model-only"]
+  env: { VLLM_CPU_SGL_KERNEL: "0", VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1", VLLM_ENGINE_ITERATION_TIMEOUT_S: "120", VLLM_RPC_TIMEOUT: "100000" }
+```
+
+The name and image follow from the Hugging Face id and the engine (`Qwen/Qwen3-8B` with `iim` → `iim-qwen3-8b`, `docker.io/intel/inference-xeon-qwen-qwen3-8b:0.1.0`) unless `model.name` / `model.image` are set. One model runs at a time: a model of another name (another id or engine) is removed on install, and its weights PVC stays. The weights are downloaded once into the PVC `<name>-weights` (`model.storage`) and mounted read-only at `/mnt/models`, so restarts and kind or gateway switches do not download again.
 
 | `model.kind` | LiteLLM | agentgateway |
 |---|---|---|
@@ -117,7 +140,7 @@ Each running agent gets its own sandbox (1 CPU, 1 GiB by default; `config.runtim
 | `values/cnpg-cluster.yaml` | PostgreSQL cluster, role and databases |
 | `values/litellm.yaml` | LiteLLM chart values (routes are generated into `values/litellm-models.yaml`) |
 | `kagent/kagent-values.yaml` | kagent chart values (`installer.yaml`, `model-values.yaml` and `atelet-values.yaml` are generated) |
-| `manifests/model/` | Model templates: `weights.yaml` (PVC + download Job), `inferenceservice.yaml` (+ `-route.yaml`), `llminferenceservice.yaml` (+ `-epp.yaml`) |
+| `manifests/model/` | Model templates: `weights.yaml` (PVC + download Job), `inferenceservice.yaml` (+ `-route.yaml`), `llminferenceservice.yaml` (+ `-epp.yaml`), `engines/<engine>.yaml` |
 | `kagent/substrate-values.yaml` | Substrate CPU limits |
 | `manifests/test-agent.yaml` | The `assistant` agent |
 | `.secrets` | Generated passwords and keys (mode 600, git-ignored); kept across runs |

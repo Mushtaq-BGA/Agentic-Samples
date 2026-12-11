@@ -21,12 +21,14 @@ REPO="$(dirname "${DIR}")"
 # config.yaml -> shell variables; an environment variable of the same name wins.
 load_config() {
     python3 - "${DIR}/config.yaml" <<'EOF'
-import shlex, sys, yaml
+import json, shlex, sys, yaml
 c = yaml.safe_load(open(sys.argv[1]))
 m, p = c["model"], c["proxy"]
 out = {
     "GATEWAY": c["gateway"], "DEPLOY_MODEL": m["deploy"], "MODEL_KIND": m.get("kind", "inferenceservice"),
     "MODEL_NAME": m.get("name"), "MODEL_ID": m["id"], "MODEL_IMAGE": m.get("image"),
+    "MODEL_ENGINE": m.get("engine", "iim"), "MODEL_DEDICATED_CPUS": m.get("dedicated_cpus", True),
+    "MODEL_ARGS": json.dumps(m.get("args") or []), "MODEL_ENV": json.dumps(m.get("env") or {}),
     "MODEL_TOOL_PARSER": m["tool_parser"], "MODEL_CPU": m["cpu"], "MODEL_MEMORY": m["memory"],
     "MODEL_STORAGE": m.get("storage", "20Gi"),
     "MODEL_KV_CACHE_GB": m["kv_cache_gb"], "LITELLM_RUST_FIRST": c["litellm"]["rust_first"],
@@ -44,12 +46,20 @@ EOF
 config="$(load_config)" || { echo "cannot read ${DIR}/config.yaml" >&2; exit 1; }
 eval "${config}"
 HF_TOKEN="${HF_TOKEN:-}"
-# Name and IIM image follow from the Hugging Face id unless set: Qwen/Qwen3-4B ->
-# iim-qwen3-4b and docker.io/intel/inference-xeon-qwen-qwen3-4b:0.1.0
+# The engine's container settings: manifests/model/engines/<model.engine>.yaml.
+ENGINE_FILE="${DIR}/manifests/model/engines/${MODEL_ENGINE}.yaml"
+[[ -f "${ENGINE_FILE}" ]] || { echo "model.engine ${MODEL_ENGINE}: no ${ENGINE_FILE}" >&2; exit 1; }
+# Name and image follow from the Hugging Face id and the engine unless set: Qwen/Qwen3-4B
+# with engine iim -> iim-qwen3-4b and docker.io/intel/inference-xeon-qwen-qwen3-4b:0.1.0
+# (the image: line of the engine file).
 # shellcheck disable=SC2153  # MODEL_ID comes from load_config
 model_slug="${MODEL_ID,,}"
-[[ -n "${MODEL_NAME}" ]] || MODEL_NAME="iim-${model_slug##*/}"
-[[ -n "${MODEL_IMAGE}" ]] || MODEL_IMAGE="docker.io/intel/inference-xeon-${model_slug//\//-}:0.1.0"
+MODEL_SLUG="${model_slug//\//-}"
+[[ -n "${MODEL_NAME}" ]] || MODEL_NAME="${MODEL_ENGINE}-${model_slug##*/}"
+if [[ -z "${MODEL_IMAGE}" ]]; then
+    MODEL_IMAGE="$(sed -n 's/^image: *\([^ #]*\).*/\1/p' "${ENGINE_FILE}")"
+    MODEL_IMAGE="${MODEL_IMAGE//'${MODEL_SLUG}'/${MODEL_SLUG}}"
+fi
 case "${MODEL_KIND}" in inferenceservice|llminferenceservice) ;; *) echo "model.kind must be inferenceservice or llminferenceservice" >&2; exit 1 ;; esac
 SECRETS_FILE="${DIR}/.secrets"
 export KUBECONFIG="${KUBECONFIG:-${HOME}/.kube/k3s.yaml}"
@@ -106,7 +116,7 @@ ensure_secrets() {
 ns_apply() { kubectl create namespace "$1" --dry-run=client -o yaml | kubectl apply -f - >/dev/null; }
 
 # Print a template with its ${VAR} placeholders filled in; unknown placeholders are an error.
-TEMPLATE_VARS=(MODEL_NAME MODEL_ID MODEL_IMAGE MODEL_CPU MODEL_MEMORY MODEL_STORAGE MODEL_TOOL_PARSER MODEL_KV_CACHE_GB
+TEMPLATE_VARS=(MODEL_NAME MODEL_ID MODEL_SLUG MODEL_IMAGE MODEL_CPU MODEL_MEMORY MODEL_STORAGE MODEL_TOOL_PARSER MODEL_KV_CACHE_GB
                KSERVE_VERSION HTTP_PROXY_URL HTTPS_PROXY_URL NO_PROXY_LIST)
 render() {
     local v args=()
@@ -122,6 +132,32 @@ def fill(m):
 sys.stdout.write(re.sub(r"\$\{([A-Z_]+)\}", fill, open(path).read()))' "$1" "${args[@]}"
 }
 
+# A model template (inferenceservice.yaml or llminferenceservice.yaml) with the engine's
+# command, args, env and securityContext merged into its container, then model.args and
+# model.env. Without dedicated CPUs the CPU limit goes, so the pod is Burstable and may
+# span NUMA nodes (the topology manager holds a Guaranteed pod to one NUMA node).
+render_model() {
+    python3 -I -c '
+import json, shlex, sys, yaml
+doc, eng = yaml.safe_load(sys.argv[1]), yaml.safe_load(sys.argv[2])
+extra_args = sys.argv[3].strip()
+extra_args = json.loads(extra_args) if extra_args.startswith("[") else shlex.split(extra_args)
+extra_env = json.loads(sys.argv[4] or "{}")
+pod = doc["spec"]["predictor"] if doc["kind"] == "InferenceService" else doc["spec"]["template"]
+c = pod["containers"][0]
+for k in ("command", "args"):
+    if k in eng:
+        c[k] = eng[k]
+c["args"] = c.get("args", []) + [str(a) for a in extra_args]
+env = {e["name"]: e for e in c.get("env", []) + eng.get("env", [])}
+env.update({k: {"name": k, "value": str(v)} for k, v in extra_env.items()})
+c["env"] = list(env.values())
+c.setdefault("securityContext", {}).update(eng.get("securityContext", {}))
+if sys.argv[5] != "true":
+    c["resources"]["limits"].pop("cpu", None)
+print(yaml.safe_dump(doc, sort_keys=False))' \
+        "$(render "$1")" "$(render "${ENGINE_FILE}")" "${MODEL_ARGS}" "${MODEL_ENV}" "${MODEL_DEDICATED_CPUS}"
+}
 
 # Idempotent Secret: secret_apply NS NAME [--type=TYPE] key=value...
 secret_apply() {
@@ -569,17 +605,25 @@ model_weights() {
 # With agentgateway the model also gets an HTTPRoute (for an LLMInferenceService: through
 # KServe's EPP scheduler and InferencePool).
 install_model() {
-    local t="${DIR}/manifests/model" other
-    step "Model ${MODEL_NAME} (${MODEL_KIND}, ${MODEL_CPU} CPU, ${MODEL_MEMORY})"
+    local t="${DIR}/manifests/model" other old
+    step "Model ${MODEL_NAME} (${MODEL_ENGINE}, ${MODEL_KIND}, ${MODEL_CPU} CPU, ${MODEL_MEMORY})"
     ns_apply models
     if [[ "${MODEL_KIND}" == "llminferenceservice" ]]; then other=isvc; else other=llminferenceservice; fi
     kubectl -n models delete "${other}" "${MODEL_NAME}" --ignore-not-found >/dev/null 2>&1 || true
+    # One model per stack: a model of another name (another id or engine) gives way. Its
+    # weights PVC stays, so switching back does not download again.
+    for old in $(kubectl -n models get isvc,llminferenceservice -o name 2>/dev/null); do
+        [[ "${old##*/}" == "${MODEL_NAME}" ]] && continue
+        info "removing ${old##*/}, replaced by ${MODEL_NAME}"
+        kubectl -n models delete "${old}" --wait=false >/dev/null
+        kubectl -n models delete httproute "${old##*/}" --ignore-not-found >/dev/null 2>&1 || true
+    done
     if [[ "${GATEWAY}" != "agentgateway" ]]; then
         kubectl -n models delete httproute "${MODEL_NAME}" --ignore-not-found >/dev/null 2>&1 || true
     fi
     model_weights
     if [[ "${MODEL_KIND}" == "inferenceservice" ]]; then
-        render "${t}/inferenceservice.yaml" | kubectl apply -f - >/dev/null
+        render_model "${t}/inferenceservice.yaml" | kubectl apply -f - >/dev/null
         [[ "${GATEWAY}" == "agentgateway" ]] && render "${t}/inferenceservice-route.yaml" | kubectl apply -f - >/dev/null
     elif [[ "${GATEWAY}" == "agentgateway" ]]; then
         # The base template plus the scheduler; the route must exist before the service.
@@ -587,7 +631,7 @@ install_model() {
 import sys, yaml
 docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
 print(yaml.safe_dump(docs[1]))' | kubectl apply -f - >/dev/null
-        { render "${t}/llminferenceservice.yaml"; echo "---"; render "${t}/llminferenceservice-epp.yaml"; } | python3 -I -c '
+        { render_model "${t}/llminferenceservice.yaml"; echo "---"; render "${t}/llminferenceservice-epp.yaml"; } | python3 -I -c '
 import sys, yaml
 base, extra = [d for d in yaml.safe_load_all(sys.stdin) if d][:2]
 def merge(a, b):
@@ -596,7 +640,7 @@ def merge(a, b):
     return a
 print(yaml.safe_dump(merge(base, extra)))' | kubectl apply -f - >/dev/null
     else
-        render "${t}/llminferenceservice.yaml" | kubectl apply -f - >/dev/null
+        render_model "${t}/llminferenceservice.yaml" | kubectl apply -f - >/dev/null
     fi
     info "loading ${MODEL_ID}..."
     kubectl -n models wait "$(model_resource)/${MODEL_NAME}" --for=condition=Ready --timeout=45m >/dev/null
@@ -760,7 +804,7 @@ cmd_validate() {
     check test "$(gateway_code "$(kubectl -n kagent get secret kagent-openai -o jsonpath='{.data.OPENAI_API_KEY}' | base64 -d)")" != 401
     if [[ "${DEPLOY_MODEL}" == "true" ]]; then
         CHECK="model ${MODEL_NAME} ready"; check kubectl -n models wait "$(model_resource)/${MODEL_NAME}" --for=condition=Ready --timeout=10s
-        if [[ "${CPU_PINNING}" == "true" ]]; then
+        if [[ "${CPU_PINNING}" == "true" && "${MODEL_DEDICATED_CPUS}" == "true" ]]; then
             CHECK="model ${MODEL_NAME} has dedicated CPUs ($(model_cpus))"; check test -n "$(model_cpus)"
         fi
         CHECK="chat completion through ${GATEWAY} on localhost:4000 (${MODEL_NAME})"
