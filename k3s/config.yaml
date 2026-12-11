@@ -1,14 +1,17 @@
 # Copyright (C) 2025-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 # Settings for atk-lite.sh. An environment variable overrides a setting, e.g.
-# DEPLOY_MODEL=false or GATEWAY=agentgateway. Secrets are generated into k3s/.secrets.
+# DEPLOY_MODEL=false or GATEWAY=agentgateway, and model options on the command line
+# override both (./k3s/atk-lite.sh model deploy --cpu 48 ...; see --help).
+# Secrets are generated into k3s/.secrets.
 
 gateway: litellm                # litellm | agentgateway; rerun to switch
 
 model:                          # templates: manifests/model/
   deploy: true
-  kind: inferenceservice        # inferenceservice | llminferenceservice
-  engine: iim                   # iim | vllm; container settings: manifests/model/engines/<engine>.yaml
+  kind: llminferenceservice     # llminferenceservice | inferenceservice (both engines)
+  engine: iim                   # iim | vllm | ovms; container settings: manifests/model/engines/<engine>.yaml
+                                # ovms: id from https://huggingface.co/OpenVINO/models, e.g. OpenVINO/Qwen3-8B-int4-ov
   id: Qwen/Qwen3-4B             # Hugging Face id
   cpu: 32
   memory: 40Gi                  # includes 8Gi /dev/shm
@@ -23,6 +26,14 @@ model:                          # templates: manifests/model/
 
 litellm:
   rust_first: true
+
+tracing:                        # Grafana Tempo + Grafana (manifests/tracing/tempo-grafana.yaml) with kagent traces
+  enabled: true
+  port: 3000                    # host port of Grafana, on every host address (admin + GRAFANA_ADMIN_PASSWORD)
+  login: false                  # false: Grafana opens without a login (visitors are Editors); admin at /login
+  capture_content: true         # prompts, responses and tool arguments in the spans
+  retention: 168h
+  storage: 10Gi
 
 proxy:                          # empty: taken from the environment
   http: ""
@@ -47,3 +58,5 @@ versions:
   substrate: 1.0.1
   agentgateway: 1.8.1
   gateway_api: v1.7.0
+  tempo: 3.1.2
+  grafana: 13.4.0

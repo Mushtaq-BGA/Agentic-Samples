@@ -1,0 +1,180 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Grafana Tempo (single binary) and Grafana for kagent traces; atk-lite.sh applies it
+# when tracing.enabled.
+#   Service tempo    (ClusterIP)   : OTLP in, 4318 HTTP and 4317 gRPC; query API 3200 (cluster only)
+#   Service grafana  (LoadBalancer): Grafana on host port ${TRACING_PORT}; admin + GRAFANA_ADMIN_PASSWORD
+#                                    in k3s/.secrets (Secret grafana-admin); tracing.login false: no login
+# Tempo keeps traces for ${TRACING_RETENTION} on the PVC tempo-data; Grafana keeps its own
+# dashboards and users on grafana-data.
+apiVersion: v1
+kind: Namespace
+metadata: { name: tracing }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: tempo-config, namespace: tracing }
+data:
+  tempo.yaml: |
+    stream_over_http_enabled: true
+    server:
+      http_listen_port: 3200
+      log_level: info
+    distributor:
+      receivers:
+        otlp:
+          protocols:
+            grpc: { endpoint: 0.0.0.0:4317 }
+            http: { endpoint: 0.0.0.0:4318 }
+    storage:
+      trace:
+        backend: local
+        wal: { path: /var/tempo/wal }
+        local: { path: /var/tempo/blocks }
+    overrides:
+      defaults:
+        compaction: { block_retention: ${TRACING_RETENTION} }
+    usage_report: { reporting_enabled: false }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: tempo-data, namespace: tracing }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: ${TRACING_STORAGE} } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: tempo, namespace: tracing }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }            # one process per data directory
+  selector: { matchLabels: { app: tempo } }
+  template:
+    metadata:
+      labels: { app: tempo }
+      annotations: { config-version: "1" }
+    spec:
+      securityContext: { fsGroup: 10001 }
+      containers:
+        - name: tempo
+          image: docker.io/grafana/tempo:${TEMPO_VERSION}
+          args: ["-target=all", "-config.file=/etc/tempo/tempo.yaml"]
+          ports:
+            - { name: http, containerPort: 3200 }
+            - { name: otlp-grpc, containerPort: 4317 }
+            - { name: otlp-http, containerPort: 4318 }
+          readinessProbe: { httpGet: { path: /ready, port: 3200 }, periodSeconds: 10 }
+          livenessProbe:  { tcpSocket: { port: 4318 }, periodSeconds: 30 }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: "1", memory: 1Gi }
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+            seccompProfile: { type: RuntimeDefault }
+          volumeMounts:
+            - { name: config, mountPath: /etc/tempo, readOnly: true }
+            - { name: data, mountPath: /var/tempo }
+      volumes:
+        - { name: config, configMap: { name: tempo-config } }
+        - { name: data, persistentVolumeClaim: { claimName: tempo-data } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: tempo, namespace: tracing }
+spec:
+  selector: { app: tempo }
+  ports:
+    - { name: http, port: 3200, targetPort: 3200 }
+    - { name: otlp-grpc, port: 4317, targetPort: 4317 }
+    - { name: otlp-http, port: 4318, targetPort: 4318 }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: grafana-datasources, namespace: tracing }
+data:
+  tempo.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Tempo
+        type: tempo
+        uid: tempo
+        access: proxy
+        url: http://tempo.tracing.svc.cluster.local:3200
+        isDefault: true
+        editable: false
+        jsonData:
+          streamingEnabled: { search: true }
+          search: { hide: false }
+          nodeGraph: { enabled: true }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: grafana-data, namespace: tracing }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: grafana, namespace: tracing }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }            # SQLite in grafana-data
+  selector: { matchLabels: { app: grafana } }
+  template:
+    metadata:
+      labels: { app: grafana }
+    spec:
+      securityContext: { fsGroup: 472 }
+      containers:
+        - name: grafana
+          image: docker.io/grafana/grafana:${GRAFANA_VERSION}
+          ports: [{ name: http, containerPort: 3000 }]
+          env:
+            - name: GF_SECURITY_ADMIN_USER
+              value: admin
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: grafana-admin, key: password } }
+            # tracing.login false: visitors are anonymous Editors (Explore needs Editor);
+            # the admin still signs in at /login.
+            - { name: GF_AUTH_ANONYMOUS_ENABLED, value: "${GRAFANA_ANONYMOUS}" }
+            - { name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: Editor }
+            - { name: GF_USERS_ALLOW_SIGN_UP, value: "false" }
+            - { name: GF_ANALYTICS_REPORTING_ENABLED, value: "false" }
+            - { name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false" }
+            - { name: GF_NEWS_NEWS_FEED_ENABLED, value: "false" }
+            # Grafana downloads its bundled apps (Traces Drilldown, ...) on start.
+            - { name: HTTP_PROXY,  value: "${HTTP_PROXY_URL}" }
+            - { name: HTTPS_PROXY, value: "${HTTPS_PROXY_URL}" }
+            - { name: NO_PROXY,    value: "${NO_PROXY_LIST}" }
+          readinessProbe: { httpGet: { path: /api/health, port: 3000 }, periodSeconds: 10 }
+          livenessProbe:  { httpGet: { path: /api/health, port: 3000 }, periodSeconds: 30, failureThreshold: 6 }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: "1", memory: 1Gi }
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 472
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+            seccompProfile: { type: RuntimeDefault }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/grafana }
+            - { name: datasources, mountPath: /etc/grafana/provisioning/datasources, readOnly: true }
+      volumes:
+        - { name: data, persistentVolumeClaim: { claimName: grafana-data } }
+        - { name: datasources, configMap: { name: grafana-datasources } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: grafana, namespace: tracing }
+spec:
+  type: LoadBalancer                       # K3s ServiceLB: every host address
+  selector: { app: grafana }
+  ports:
+    - { name: http, port: ${TRACING_PORT}, targetPort: 3000 }

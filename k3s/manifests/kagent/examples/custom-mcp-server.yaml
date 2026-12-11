@@ -1,0 +1,179 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Example: your own code as MCP tools for kagent agents.
+#
+#   kubectl apply -f k3s/manifests/kagent/examples/custom-mcp-server.yaml
+#   kubectl -n kagent get remotemcpserver my-tools -o jsonpath='{.status.discoveredTools[*].name}'
+#
+# 1. ConfigMap my-tools-code: the tools, in server.py. A tool is a Python function plus a
+#    JSON schema for its arguments, listed in TOOLS. Edit, re-apply, restart the Deployment.
+# 2. Deployment + Service my-tools (namespace mcp-tools): runs server.py on port 8080.
+#    Standard library only, so no image build, pip install or proxy. It speaks MCP's
+#    Streamable HTTP transport (JSON-RPC over POST /mcp, JSON responses, no sessions).
+#    For larger servers use the MCP Python SDK (FastMCP) in your own image instead.
+# 3. RemoteMCPServer my-tools (namespace kagent): registers the server with kagent, which
+#    lists its tools; agents reference it in spec.template.inline.tools (tools-agent.yaml).
+#    Use the full DNS name: agent sandboxes reach only names their egress allows.
+apiVersion: v1
+kind: Namespace
+metadata: { name: mcp-tools }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: my-tools-code, namespace: mcp-tools }
+data:
+  server.py: |
+    """Minimal MCP server (Streamable HTTP, stateless, JSON responses). Add tools to TOOLS."""
+    import json, os, platform, time
+    from datetime import datetime, timezone
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from zoneinfo import ZoneInfo
+
+    # ---- your code: one function per tool --------------------------------------------
+    def current_time(tz="UTC"):
+        zone = timezone.utc if tz.upper() == "UTC" else ZoneInfo(tz)   # other zones need tzdata
+        return datetime.now(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    def text_stats(text):
+        words = text.split()
+        return {"characters": len(text), "words": len(words), "lines": text.count("\n") + 1,
+                "longest_word": max(words, key=len) if words else ""}
+
+    def server_info():
+        return {"python": platform.python_version(), "host": platform.node(),
+                "cpus": os.cpu_count(), "uptime_s": round(time.monotonic() - STARTED, 1)}
+
+    TOOLS = {
+        "current_time": (current_time, "Current date and time in a time zone.",
+                         {"tz": {"type": "string", "description": "IANA time zone, e.g. Asia/Kolkata"}}, []),
+        "text_stats": (text_stats, "Count characters, words and lines of a text.",
+                       {"text": {"type": "string"}}, ["text"]),
+        "server_info": (server_info, "Python version, host and CPU count of this tool server.", {}, []),
+    }
+    # ----------------------------------------------------------------------------------
+
+    STARTED = time.monotonic()
+    PROTOCOL = "2025-06-18"
+
+    def handle(msg):
+        method, params = msg.get("method"), msg.get("params") or {}
+        if method == "initialize":
+            return {"protocolVersion": params.get("protocolVersion", PROTOCOL),
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "my-tools", "version": "1.0.0"}}
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return {"tools": [{"name": n, "description": d,
+                               "inputSchema": {"type": "object", "properties": p, "required": r}}
+                              for n, (_, d, p, r) in TOOLS.items()]}
+        if method == "tools/call":
+            fn = TOOLS.get(params.get("name"), (None,))[0]
+            if fn is None:
+                raise KeyError(f"unknown tool {params.get('name')}")
+            try:
+                out = fn(**(params.get("arguments") or {}))
+                text = out if isinstance(out, str) else json.dumps(out)
+                return {"content": [{"type": "text", "text": text}], "isError": False}
+            except Exception as e:   # a tool error goes back to the model, not as a protocol error
+                return {"content": [{"type": "text", "text": f"error: {e}"}], "isError": True}
+        raise LookupError(method)
+
+    def reply(msg):
+        if "id" not in msg:          # a notification: no response
+            return None
+        try:
+            return {"jsonrpc": "2.0", "id": msg["id"], "result": handle(msg)}
+        except LookupError as e:
+            return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": f"method not found: {e}"}}
+        except Exception as e:
+            return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": str(e)}}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def send(self, code, body=None):
+            data = json.dumps(body).encode() if body is not None else b""
+            self.send_response(code)
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            if self.path.rstrip("/") != "/mcp":
+                return self.send(404)
+            try:
+                msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            except ValueError:
+                return self.send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+            out = [r for r in map(reply, msg) if r] if isinstance(msg, list) else reply(msg)
+            self.send(202) if not out else self.send(200, out)
+
+        def do_GET(self):            # no server-initiated stream; /healthz for the probes
+            self.send(200, {"ok": True}) if self.path == "/healthz" else self.send(405)
+
+        def do_DELETE(self):
+            self.send(405)
+
+        def log_message(self, fmt, *args):
+            print(f"{self.address_string()} {fmt % args}", flush=True)
+
+    if __name__ == "__main__":
+        print("my-tools MCP server on :8080/mcp, tools:", ", ".join(TOOLS), flush=True)
+        ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: my-tools, namespace: mcp-tools }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: my-tools } }
+  template:
+    metadata:
+      labels: { app: my-tools }
+      annotations: { code-version: "1" }      # bump to restart after editing server.py
+    spec:
+      containers:
+        - name: server
+          image: docker.io/library/python:3.12-slim
+          command: ["python3", "-u", "/app/server.py"]
+          ports: [{ name: http, containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 10 }
+          livenessProbe:  { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 30 }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { cpu: 500m, memory: 256Mi }
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+            seccompProfile: { type: RuntimeDefault }
+          volumeMounts: [{ name: code, mountPath: /app, readOnly: true }]
+      volumes:
+        - name: code
+          configMap: { name: my-tools-code }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: my-tools, namespace: mcp-tools }
+spec:
+  selector: { app: my-tools }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata: { name: my-tools, namespace: kagent }
+spec:
+  description: Example custom tools (current_time, text_stats, server_info)
+  protocol: STREAMABLE_HTTP
+  url: http://my-tools.mcp-tools.svc.cluster.local:8080/mcp
+  timeout: 30s
+  # A token or API key for your server: the egress gateway adds it to each request, so
+  # the agent sandbox never sees it.
+  # headersFrom:
+  #   - name: Authorization
+  #     valueFrom: { type: Secret, name: my-tools-token, key: header }

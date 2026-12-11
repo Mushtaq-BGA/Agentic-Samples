@@ -1,0 +1,41 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Example: an agent with tools - your own MCP server (custom-mcp-server.yaml) and a
+# read-only subset of kagent's built-in Kubernetes tools.
+#
+#   kubectl apply -f k3s/manifests/kagent/examples/custom-mcp-server.yaml
+#   kubectl apply -f k3s/manifests/kagent/examples/tools-agent.yaml
+#
+# Then chat with "tools-assistant" in the kagent UI, e.g. "What time is it in Tokyo?" or
+# "How many pods run in the models namespace?".
+# modelConfig is the ModelConfig of the deployed model (manifests/kagent/modelconfig.yaml);
+# change it if model.name or model.id differ.
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: tools-assistant
+  namespace: kagent
+spec:
+  harnessRef: { name: kagent-default }
+  template:
+    inline:
+      modelConfig: { name: iim-qwen3-4b }
+      description: Assistant with custom tools and read-only Kubernetes tools
+      systemPrompt: |
+        You are a concise assistant. Use the tools when they help: current_time for dates
+        and times, text_stats for counting, and the Kubernetes tools to look at the
+        cluster. Never guess what a tool can tell you.
+      tools:
+        # Your own server: every tool it offers (leave out "tools" to allow all).
+        - mcp:
+            server: { kind: RemoteMCPServer, name: my-tools }
+            tools: [current_time, text_stats, server_info]
+        # kagent's tool server (126 tools): only these read-only ones.
+        - mcp:
+            server: { kind: RemoteMCPServer, name: kagent-tool-server }
+            tools: [k8s_get_resources, k8s_describe_resource, k8s_get_pod_logs, k8s_get_events]
+        # A tool that changes things: the user confirms each call in the UI.
+        # - mcp:
+        #     server: { kind: RemoteMCPServer, name: kagent-tool-server }
+        #     tools: [k8s_scale]
+        #     requireApproval: true

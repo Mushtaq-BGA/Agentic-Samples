@@ -5,7 +5,7 @@
 # tensor parallel across NUMA nodes set model.dedicated_cpus: false (see config.yaml).
 # atk-lite.sh merges this into the model container of inferenceservice.yaml or
 # llminferenceservice.yaml; model.args and model.env are added on top.
-image: public.ecr.aws/q9t5s3a7/vllm-cpu-release-repo:v0.28.0   # default when model.image is empty
+image: vllm/vllm-openai-cpu:v0.35.0   # default when model.image is empty
 command: ["vllm", "serve", "/mnt/models"]
 args:
   - --served-model-name=${MODEL_NAME}

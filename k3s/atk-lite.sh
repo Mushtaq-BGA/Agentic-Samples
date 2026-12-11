@@ -5,27 +5,77 @@
 # Agent Toolkit Lite — single-node K3s with KServe, CloudNativePG, a model gateway
 # (LiteLLM or agentgateway) and kagent. Settings: k3s/config.yaml
 #
-# Usage: ./k3s/atk-lite.sh <command> [-y]
-#   install      install or update everything
-#   status       nodes, pods, model and endpoints
-#   validate     chat through LiteLLM, then a prompt to the kagent "assistant" agent
-#   uninstall    remove K3s and everything in it, including the database
-#                (keeps k3s/.secrets and the Docker stack's data)
-#   -y, --yes    do not ask for confirmation
+# Usage: ./k3s/atk-lite.sh <command> [options]
+#   install           install or update everything
+#   status            nodes, pods, model and endpoints
+#   validate          chat through LiteLLM, then a prompt to the kagent "assistant" agent
+#                     (and its trace in Tempo with tracing.enabled)
+#   model deploy      deploy or switch the model only (model, gateway route, kagent ModelConfig)
+#   model undeploy    remove the model, its gateway route and ModelConfig (weights are kept)
+#   model status      the deployed models and the one in config.yaml: kind, engine, CPU,
+#                     memory, pinned CPUs, deployed
+#   uninstall         remove K3s and everything in it, including the database
+#                     (keeps k3s/.secrets and the Docker stack's data)
+#
+# Options:
+#   -y, --yes                 do not ask for confirmation
+#   --purge                   model undeploy: also delete the downloaded weights
+# Model options (install, model deploy; they override config.yaml model.*, not saved):
+#   --id ID                   Hugging Face id, e.g. Qwen/Qwen3-8B
+#   --engine iim|vllm|ovms    --kind llminferenceservice|inferenceservice
+#                             (ovms: --id OpenVINO/<model>, e.g. OpenVINO/Qwen3-8B-int4-ov)
+#   --cpu N                   --memory 64Gi            --storage 40Gi
+#   --name NAME               --image IMAGE            --tool-parser hermes
+#   --kv-cache-gb N           --dedicated-cpus true|false (or --no-dedicated-cpus)
+#   --args "FLAGS"            extra engine flags, e.g. "--tensor-parallel-size=2" (replaces model.args)
+#   --env KEY=VALUE           extra container env, repeatable (replaces model.env)
+# Example: ./k3s/atk-lite.sh model deploy --id Qwen/Qwen3-8B --cpu 48 --memory 64Gi -y
 # =============================================================================
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(dirname "${DIR}")"
 
+# Command-line options, read before config.yaml. A model option sets the variable that
+# an environment variable would (--cpu -> MODEL_CPU), so it wins over config.yaml.
+ARGS=() YES=false HELP=false PURGE=false
+model_env=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --*=*) set -- "${1%%=*}" "${1#*=}" "${@:2}"; continue ;;     # --cpu=48 -> --cpu 48
+        -y|--yes) YES=true ;;
+        -h|--help) HELP=true ;;
+        --purge) PURGE=true ;;
+        --no-dedicated-cpus) export MODEL_DEDICATED_CPUS=false ;;
+        --id|--engine|--kind|--cpu|--memory|--storage|--name|--image|--tool-parser|--kv-cache-gb|--dedicated-cpus|--args|--env)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "$1 needs a value" >&2; exit 1; }
+            if [[ "$1" == --env ]]; then
+                [[ "$2" == ?*=* ]] || { echo "--env takes KEY=VALUE, got: $2" >&2; exit 1; }
+                model_env+=("$2")
+            else
+                opt="${1#--}"; opt="${opt//-/_}"
+                export "MODEL_${opt^^}=$2"           # --kv-cache-gb -> MODEL_KV_CACHE_GB
+            fi
+            shift ;;
+        -*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
+        *) ARGS+=("$1") ;;
+    esac
+    shift
+done
+if (( ${#model_env[@]} )); then
+    MODEL_ENV="$(python3 -I -c 'import json, sys; print(json.dumps(dict(a.split("=", 1) for a in sys.argv[1:])))' "${model_env[@]}")"
+    export MODEL_ENV
+fi
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+
 # config.yaml -> shell variables; an environment variable of the same name wins.
 load_config() {
     python3 - "${DIR}/config.yaml" <<'EOF'
 import json, shlex, sys, yaml
 c = yaml.safe_load(open(sys.argv[1]))
-m, p = c["model"], c["proxy"]
+m, p, t = c["model"], c["proxy"], c.get("tracing") or {}
 out = {
-    "GATEWAY": c["gateway"], "DEPLOY_MODEL": m["deploy"], "MODEL_KIND": m.get("kind", "inferenceservice"),
+    "GATEWAY": c["gateway"], "DEPLOY_MODEL": m["deploy"], "MODEL_KIND": m.get("kind", "llminferenceservice"),
     "MODEL_NAME": m.get("name"), "MODEL_ID": m["id"], "MODEL_IMAGE": m.get("image"),
     "MODEL_ENGINE": m.get("engine", "iim"), "MODEL_DEDICATED_CPUS": m.get("dedicated_cpus", True),
     "MODEL_ARGS": json.dumps(m.get("args") or []), "MODEL_ENV": json.dumps(m.get("env") or {}),
@@ -36,6 +86,9 @@ out = {
     "DOCKERHUB_FROM_DOCKER_CONFIG": c["dockerhub_from_docker_config"],
     "CPU_PINNING": c.get("cpu", {}).get("pinning", False),
     "CPU_RESERVED_CORES_PER_NUMA": c.get("cpu", {}).get("reserved_cores_per_numa", 2),
+    "TRACING": t.get("enabled", False), "TRACING_PORT": t.get("port", 3000),
+    "TRACING_CAPTURE_CONTENT": t.get("capture_content", True), "TRACING_LOGIN": t.get("login", True),
+    "TRACING_RETENTION": t.get("retention", "168h"), "TRACING_STORAGE": t.get("storage", "10Gi"),
 }
 out.update({f"{k.upper()}_VERSION": x for k, x in c["versions"].items()})
 for k, x in out.items():
@@ -61,10 +114,20 @@ if [[ -z "${MODEL_IMAGE}" ]]; then
     MODEL_IMAGE="${MODEL_IMAGE//'${MODEL_SLUG}'/${MODEL_SLUG}}"
 fi
 case "${MODEL_KIND}" in inferenceservice|llminferenceservice) ;; *) echo "model.kind must be inferenceservice or llminferenceservice" >&2; exit 1 ;; esac
+# OVMS serves OpenVINO models only; it does not convert the original weights at start.
+[[ "${MODEL_ENGINE}" != ovms || "${MODEL_ID}" == OpenVINO/* ]] || {
+    echo "engine ovms needs an OpenVINO model id, e.g. --id OpenVINO/${MODEL_ID##*/}-int4-ov (see https://huggingface.co/OpenVINO/models): ${MODEL_ID}" >&2; exit 1; }
+[[ "${MODEL_CPU}" =~ ^[0-9]+(\.[0-9]+)?$|^[0-9]+m$ ]] || { echo "model cpu must be a number, e.g. 32 or 500m: ${MODEL_CPU}" >&2; exit 1; }
+[[ "${MODEL_MEMORY}" =~ ^[0-9]+(Ki|Mi|Gi|Ti)?$ ]] || { echo "model memory must be e.g. 40Gi: ${MODEL_MEMORY}" >&2; exit 1; }
+[[ "${MODEL_STORAGE}" =~ ^[0-9]+(Ki|Mi|Gi|Ti)?$ ]] || { echo "model storage must be e.g. 20Gi: ${MODEL_STORAGE}" >&2; exit 1; }
+[[ "${TRACING}" == true || "${TRACING}" == false ]] || { echo "tracing.enabled must be true or false: ${TRACING}" >&2; exit 1; }
+[[ "${TRACING_LOGIN}" == true || "${TRACING_LOGIN}" == false ]] || { echo "tracing.login must be true or false: ${TRACING_LOGIN}" >&2; exit 1; }
+GRAFANA_ANONYMOUS="$([[ "${TRACING_LOGIN}" == true ]] && echo false || echo true)"
+[[ "${MODEL_DEDICATED_CPUS}" == true || "${MODEL_DEDICATED_CPUS}" == false ]] \
+    || { echo "model dedicated_cpus must be true or false: ${MODEL_DEDICATED_CPUS}" >&2; exit 1; }
 SECRETS_FILE="${DIR}/.secrets"
 export KUBECONFIG="${KUBECONFIG:-${HOME}/.kube/k3s.yaml}"
 export PATH="${HOME}/.local/bin:${PATH}"
-YES=false
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 ok()   { echo -e "${GREEN}✔  $*${NC}"; }
@@ -103,7 +166,7 @@ ensure_secrets() {
     for key in POSTGRES_ADMIN_PASSWORD LITELLM_DB_PASSWORD LITELLM_MASTER_KEY LITELLM_SALT_KEY \
                KAGENT_OWNER_PASSWORD KAGENT_READWRITE_PASSWORD \
                SUBSTRATE_OWNER_PASSWORD SUBSTRATE_READWRITE_PASSWORD \
-               AGENTGATEWAY_ADMIN_KEY AGENTGATEWAY_KAGENT_KEY; do
+               AGENTGATEWAY_ADMIN_KEY AGENTGATEWAY_KAGENT_KEY GRAFANA_ADMIN_PASSWORD; do
         [[ -n "$(secret_get "${key}")" ]] && continue
         case "${key}" in
             LITELLM_MASTER_KEY|AGENTGATEWAY_*_KEY) value="sk-$(openssl rand -hex 16)" ;;
@@ -117,7 +180,8 @@ ns_apply() { kubectl create namespace "$1" --dry-run=client -o yaml | kubectl ap
 
 # Print a template with its ${VAR} placeholders filled in; unknown placeholders are an error.
 TEMPLATE_VARS=(MODEL_NAME MODEL_ID MODEL_SLUG MODEL_IMAGE MODEL_CPU MODEL_MEMORY MODEL_STORAGE MODEL_TOOL_PARSER MODEL_KV_CACHE_GB
-               MODEL_GATEWAY_URL KSERVE_VERSION HTTP_PROXY_URL HTTPS_PROXY_URL NO_PROXY_LIST)
+               MODEL_GATEWAY_URL KSERVE_VERSION HTTP_PROXY_URL HTTPS_PROXY_URL NO_PROXY_LIST
+               TRACING_PORT TRACING_RETENTION TRACING_STORAGE TEMPO_VERSION GRAFANA_VERSION GRAFANA_ANONYMOUS)
 MODEL_GATEWAY_URL=""   # set by install_kagent: the gateway's OpenAI URL
 render() {
     local v args=()
@@ -134,8 +198,8 @@ sys.stdout.write(re.sub(r"\$\{([A-Z_]+)\}", fill, open(path).read()))' "$1" "${a
 }
 
 # A model template (inferenceservice.yaml or llminferenceservice.yaml) with the engine's
-# command, args, env and securityContext merged into its container, then model.args and
-# model.env. Without dedicated CPUs the CPU limit goes, so the pod is Burstable and may
+# command, args, env, securityContext and health path merged into its container, then
+# model.args and model.env. Without dedicated CPUs the CPU limit goes, so the pod is Burstable and may
 # span NUMA nodes (the topology manager holds a Guaranteed pod to one NUMA node).
 render_model() {
     python3 -I -c '
@@ -154,6 +218,10 @@ env = {e["name"]: e for e in c.get("env", []) + eng.get("env", [])}
 env.update({k: {"name": k, "value": str(v)} for k, v in extra_env.items()})
 c["env"] = list(env.values())
 c.setdefault("securityContext", {}).update(eng.get("securityContext", {}))
+if "health" in eng:                  # the engine'"'"'s health path for the probes (default /health)
+    for p in ("startupProbe", "readinessProbe", "livenessProbe"):
+        if "httpGet" in c.get(p, {}):
+            c[p]["httpGet"]["path"] = eng["health"]
 if sys.argv[5] != "true":
     c["resources"]["limits"].pop("cpu", None)
 print(yaml.safe_dump(doc, sort_keys=False))' \
@@ -409,6 +477,8 @@ install_litellm() {
     secret_apply litellm litellm-master-key "master-key=$(secret_get LITELLM_MASTER_KEY)"
     # Encrypts credentials LiteLLM stores in its database: never change it afterwards.
     secret_apply litellm litellm-env "LITELLM_SALT_KEY=$(secret_get LITELLM_SALT_KEY)"
+    # No models in the config: the model is registered through LiteLLM's API and kept in its
+    # database (litellm_route), so deploying or removing one needs no Helm upgrade.
     cat > "${DIR}/values/litellm-models.yaml" <<EOF
 # Generated by atk-lite.sh from config.yaml — do not edit.
 gateway:
@@ -419,15 +489,10 @@ gateway:
     - { name: NO_PROXY,    value: "${NO_PROXY_LIST}" }
   config:
     proxy_config:
-      model_list:
-        - model_name: ${MODEL_NAME}
-          litellm_params:
-            model: hosted_vllm/${MODEL_NAME}
-            api_base: $(model_url)
-      router_settings:
-        model_group_alias: { "${MODEL_ID}": "${MODEL_NAME}" }
+      model_list: []
       general_settings:
         master_key: os.environ/LITELLM_MASTER_KEY
+        store_model_in_db: true       # /model/new and /model/delete
 EOF
     helm_install litellm oci://ghcr.io/berriai/litellm/chart/litellm litellm \
         --version "${LITELLM_VERSION}" --set image.tag="v${LITELLM_VERSION}" \
@@ -479,6 +544,47 @@ PY
     [[ "${key}" == sk-* ]] || die "could not create the LiteLLM key ${1}"
     secret_set "${env_key}" "${key}"
     echo "${key}"
+}
+
+# The model's LiteLLM route, through LiteLLM's API (stored in its database): the model name
+# and its Hugging Face id as an alias, both to the model's URL. Our entries carry ids
+# atk-lite-*; others (made in the LiteLLM UI) are left alone.
+#   litellm_route add      route MODEL_NAME (and remove our routes for other models)
+#   litellm_route remove   remove our routes
+#   litellm_route list     print our routes
+litellm_route() {
+    litellm_py "$1" "${MODEL_NAME}" "${MODEL_ID}" "$(model_url)" <<PY
+${LITELLM_CLIENT}
+import time
+action, name, alias, base = sys.argv[1:5]
+want = {} if action != "add" else {
+    "atk-lite-" + name: name,
+    "atk-lite-alias-" + name: alias,
+}
+have = {m["model_info"]["id"]: m for m in call("/model/info")["data"]
+        if str((m.get("model_info") or {}).get("id", "")).startswith("atk-lite-")}
+if action == "list":
+    for i, m in sorted(have.items()):
+        print(f'{m["model_name"]} -> {m["litellm_params"].get("api_base")}')
+    sys.exit(0)
+for i, m in have.items():
+    if want.get(i) != m["model_name"] or m["litellm_params"].get("api_base") != base:
+        call("/model/delete", {"id": i})
+        print(f'removed route {m["model_name"]}')
+for i, n in want.items():
+    if i in have and have[i]["model_name"] == n and have[i]["litellm_params"].get("api_base") == base:
+        continue
+    call("/model/new", {"model_name": n, "model_info": {"id": i},
+                        "litellm_params": {"model": "hosted_vllm/" + name, "api_base": base}})
+    print(f"added route {n} -> {base}")
+if action == "add":   # the router picks up database models after a moment
+    start = time.time()
+    while name not in [m["id"] for m in call("/v1/models")["data"]]:
+        if time.time() - start > 120:
+            sys.exit(f"LiteLLM does not list {name} after 120 s")
+        time.sleep(2)
+    print(f"LiteLLM routes {name} ({time.time() - start:.0f} s)")
+PY
 }
 
 # The in-cluster OpenAI base URL of the active gateway (kagent and clients use it).
@@ -645,7 +751,43 @@ print(yaml.safe_dump(merge(base, extra)))' | kubectl apply -f - >/dev/null
     fi
     info "loading ${MODEL_ID}..."
     kubectl -n models wait "$(model_resource)/${MODEL_NAME}" --for=condition=Ready --timeout=45m >/dev/null
+    # LiteLLM's route through its API; agentgateway's HTTPRoute was applied above.
+    if [[ "${GATEWAY}" == "litellm" ]]; then litellm_route add; fi
     ok "${MODEL_NAME} ready ($(model_url), via ${GATEWAY})"
+}
+
+# Grafana Tempo and Grafana for kagent traces (manifests/tracing/tempo-grafana.yaml); with
+# tracing.enabled false both are removed, traces included.
+TRACING_OTLP_URL="http://tempo.tracing.svc.cluster.local:4318"
+host_ip() { hostname -I | awk '{print $1}'; }
+grafana_api() {   # grafana_api PATH -> GET as admin through the host port
+    curl -sf --noproxy '*' --max-time 10 -u "admin:$(secret_get GRAFANA_ADMIN_PASSWORD)" "http://127.0.0.1:${TRACING_PORT}$1"
+}
+# Spans are batched, so a trace can take a few seconds to appear. Asks Tempo through
+# Grafana's data source, so it also checks Grafana -> Tempo: tempo_has_service NAME
+tempo_has_service() {
+    local i
+    for i in $(seq 12); do
+        grafana_api "/api/datasources/proxy/uid/tempo/api/search?tags=service.name%3D$1&limit=1" \
+            | python3 -c 'import json, sys; sys.exit(not json.load(sys.stdin).get("traces"))' && return 0
+        sleep 5
+    done
+    return 1
+}
+install_tracing() {
+    if [[ "${TRACING}" != "true" ]]; then
+        if kubectl get namespace tracing >/dev/null 2>&1; then
+            kubectl delete namespace tracing --wait=false >/dev/null
+            info "tracing off: Tempo and Grafana removed (namespace tracing)"
+        fi
+        return
+    fi
+    step "Grafana Tempo ${TEMPO_VERSION} and Grafana ${GRAFANA_VERSION} (kagent traces)"
+    secret_apply tracing grafana-admin "password=$(secret_get GRAFANA_ADMIN_PASSWORD)"
+    render "${DIR}/manifests/tracing/tempo-grafana.yaml" | kubectl apply -f - >/dev/null
+    kubectl -n tracing rollout status deploy/tempo --timeout=5m >/dev/null
+    kubectl -n tracing rollout status deploy/grafana --timeout=5m >/dev/null
+    ok "Tempo and Grafana ready (Grafana: http://$(host_ip):${TRACING_PORT}, OTLP: ${TRACING_OTLP_URL})"
 }
 
 install_kagent_cli() {
@@ -684,6 +826,22 @@ providers:
     config:
       baseUrl: "$(gateway_url)"
 EOF
+    # Traces of the controller and of every agent (model calls, tool calls, sub-agents)
+    # to Tempo over OTLP/HTTP; empty telemetry blocks turn them off again. kagent posts to
+    # the endpoint as given, so it includes the path /v1/traces.
+    if [[ "${TRACING}" == "true" ]]; then
+        cat > "${gen}/telemetry.yaml" <<EOF
+config:
+  telemetry:
+    traces: { endpoint: "${TRACING_OTLP_URL}/v1/traces", protocol: http/protobuf }
+  runtimeDefaults:
+    telemetry:
+      traces: { endpoint: "${TRACING_OTLP_URL}/v1/traces", protocol: http/protobuf }
+      captureContent: ${TRACING_CAPTURE_CONTENT}
+EOF
+    else
+        printf 'config:\n  telemetry: {}\n  runtimeDefaults:\n    telemetry: {}\n' > "${gen}/telemetry.yaml"
+    fi
     cat > "${gen}/installer.yaml" <<EOF
 connection:
   namespace: kagent
@@ -692,7 +850,7 @@ install:
   kagent:
     repository: oci://ghcr.io/kagent-dev/kagent/helm/
     version: "${KAGENT_VERSION}"
-    valuesFiles: ["${DIR}/values/kagent.yaml", "${gen}/model.yaml"]
+    valuesFiles: ["${DIR}/values/kagent.yaml", "${gen}/model.yaml", "${gen}/telemetry.yaml"]
   substrate:
     repository: oci://ghcr.io/kagent-dev/substrate/helm/
     version: "${SUBSTRATE_VERSION}"
@@ -700,22 +858,31 @@ install:
   atelet:
     valuesFiles: ["${DIR}/values/substrate.yaml", "${gen}/atelet.yaml"]
 EOF
-    # kagent has its own key on either gateway; the installer reads it as OPENAI_API_KEY.
     local key
-    if [[ "${GATEWAY}" == "litellm" ]]; then key="$(litellm_key kagent)"; else key="$(secret_get AGENTGATEWAY_KAGENT_KEY)"; fi
+    key="$(kagent_key)"
     # --profile minimal: none of the ten sample agents (each would be its own sandbox).
     OPENAI_API_KEY="${key}" kagent \
         --config "${gen}/installer.yaml" install --skip-database-setup --profile minimal
     rm -rf "${gen}"
-    # Our ModelConfig for the model (manifests/kagent/modelconfig.yaml) and its key; one of
-    # an earlier model gives way. The chart's default-model-config stays as the fallback.
+    kagent_modelconfig "${key}"
+    ok "kagent ready (UI: http://localhost:8080, ModelConfig ${MODEL_NAME})"
+}
+
+# kagent's own key on either gateway (the installer reads it as OPENAI_API_KEY).
+kagent_key() {
+    if [[ "${GATEWAY}" == "litellm" ]]; then litellm_key kagent; else secret_get AGENTGATEWAY_KAGENT_KEY; fi
+}
+
+# Our ModelConfig for the model (manifests/kagent/modelconfig.yaml), its key and the test
+# agent; one of an earlier model gives way. The chart's default-model-config stays as the
+# fallback for agents made in the UI: kagent_modelconfig KEY
+kagent_modelconfig() {
     MODEL_GATEWAY_URL="$(gateway_url)"
-    secret_apply kagent kagent-gateway-key "OPENAI_API_KEY=${key}"
+    secret_apply kagent kagent-gateway-key "OPENAI_API_KEY=$1"
     render "${DIR}/manifests/kagent/modelconfig.yaml" | kubectl apply -f - >/dev/null
     kubectl -n kagent delete modelconfig -l app.kubernetes.io/managed-by=atk-lite \
         --field-selector "metadata.name!=${MODEL_NAME}" >/dev/null 2>&1 || true
     render "${DIR}/manifests/kagent/test-agent.yaml" | kubectl apply -f - >/dev/null
-    ok "kagent ready (UI: http://localhost:8080, ModelConfig ${MODEL_NAME})"
 }
 
 summary() {
@@ -727,6 +894,9 @@ summary() {
         echo "  agentgateway    : http://localhost:4000/v1   (key: AGENTGATEWAY_ADMIN_KEY in k3s/.secrets)"
     fi
     echo "  Model           : ${MODEL_NAME} → $(model_url)"
+    if [[ "${TRACING}" == "true" ]]; then
+        echo "  Grafana (traces): http://$(host_ip):${TRACING_PORT}   ($([[ "${TRACING_LOGIN}" == true ]] && echo "login: " || echo "no login; admin at /login: ")admin + GRAFANA_ADMIN_PASSWORD in k3s/.secrets)"
+    fi
     echo "  kubectl         : export KUBECONFIG=${KUBECONFIG}"
     echo "  Check           : ./k3s/atk-lite.sh validate"
 }
@@ -735,7 +905,7 @@ summary() {
 cmd_install() {
     echo "This installs K3s ${K3S_VERSION}, cert-manager ${CERT_MANAGER_VERSION}, KServe ${KSERVE_VERSION},"
     echo "CloudNativePG (PostgreSQL 16), the gateway ${GATEWAY},"
-    echo "the model ${MODEL_NAME} and kagent ${KAGENT_VERSION}, using sudo for K3s."
+    echo "the model ${MODEL_NAME}, $([[ "${TRACING}" == true ]] && echo "Tempo ${TEMPO_VERSION}, Grafana ${GRAFANA_VERSION} and ")kagent ${KAGENT_VERSION}, using sudo for K3s."
     echo "It first stops the Docker stack (docker/agent-toolkit.sh down; its data is kept)."
     confirm "Continue?"
     ensure_secrets
@@ -747,13 +917,14 @@ cmd_install() {
     install_postgres
     install_gateway
     if [[ "${DEPLOY_MODEL}" == "true" ]]; then install_model; else info "skipping the model (DEPLOY_MODEL=false)"; fi
+    install_tracing
     install_kagent
     summary
 }
 
 # validate and status check what is deployed, which may differ from config.yaml
 # (e.g. after GATEWAY=agentgateway ./k3s/atk-lite.sh install).
-use_deployed() {
+use_deployed_gateway() {
     local g=""
     if helm -n litellm status litellm >/dev/null 2>&1; then g=litellm
     elif helm -n agentgateway-system status agentgateway >/dev/null 2>&1; then g=agentgateway; fi
@@ -761,6 +932,9 @@ use_deployed() {
         warn "config.yaml says gateway ${GATEWAY}, the cluster runs ${g}; using ${g}"
         GATEWAY="${g}"
     fi
+}
+use_deployed() {
+    use_deployed_gateway
     DEPLOY_MODEL=false
     if kubectl -n models get isvc "${MODEL_NAME}" >/dev/null 2>&1; then DEPLOY_MODEL=true; MODEL_KIND=inferenceservice
     elif kubectl -n models get llminferenceservice "${MODEL_NAME}" >/dev/null 2>&1; then DEPLOY_MODEL=true; MODEL_KIND=llminferenceservice; fi
@@ -844,6 +1018,15 @@ cmd_validate() {
         echo "    ${answer}"
         check test -n "${answer}" -a "${answer#*rror}" = "${answer}"
     fi
+    if [[ "${TRACING}" == "true" ]]; then
+        CHECK="Grafana admin login on http://$(host_ip):${TRACING_PORT}"
+        check curl -sf --noproxy '*' --max-time 10 -o /dev/null -u "admin:$(secret_get GRAFANA_ADMIN_PASSWORD)" \
+            "http://$(host_ip):${TRACING_PORT}/api/user"
+        CHECK="Grafana $([[ "${TRACING_LOGIN}" == true ]] && echo "needs a login" || echo "opens without a login")"
+        check test "$(curl -s --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "http://$(host_ip):${TRACING_PORT}/api/search")" \
+            = "$([[ "${TRACING_LOGIN}" == true ]] && echo 401 || echo 200)"
+        CHECK="agent traces in Tempo through Grafana (service assistant)"; check tempo_has_service assistant
+    fi
     (( failed == 0 )) || die "${failed} check(s) failed"
     ok "All checks passed"
 }
@@ -856,23 +1039,127 @@ cmd_uninstall() {
     ok "K3s removed. k3s/.secrets is kept; start the Docker stack again with ./docker/agent-toolkit.sh up"
 }
 
+# --- model deploy | undeploy | status: the model only, on a running stack ---------------
+need_cluster() {
+    kubectl get nodes >/dev/null 2>&1 || die "no cluster (KUBECONFIG=${KUBECONFIG}): run ./k3s/atk-lite.sh install first"
+    kubectl get crd inferenceservices.serving.kserve.io >/dev/null 2>&1 || die "KServe is not installed: run ./k3s/atk-lite.sh install first"
+    use_deployed_gateway
+}
+deployed_models() { kubectl -n models get isvc,llminferenceservice -o name 2>/dev/null || true; }
+
+cmd_model_deploy() {
+    need_cluster
+    if [[ "${MODEL_KIND}" == "llminferenceservice" ]] && ! kubectl get crd llminferenceservices.serving.kserve.io >/dev/null 2>&1; then
+        die "the LLMInferenceService controller is not installed: run ./k3s/atk-lite.sh install --kind llminferenceservice"
+    fi
+    if [[ "${MODEL_DEDICATED_CPUS}" == "true" && ! "${MODEL_CPU}" =~ ^[0-9]+$ ]]; then
+        warn "cpu ${MODEL_CPU} is not a whole number: the model gets no dedicated cores"
+    fi
+    local current
+    current="$(deployed_models | sed 's|.*/||' | paste -sd, -)"
+    echo "Model ${MODEL_NAME}: ${MODEL_ID}, engine ${MODEL_ENGINE}, ${MODEL_KIND}, ${MODEL_CPU} CPU, ${MODEL_MEMORY}"
+    echo "  image ${MODEL_IMAGE}, dedicated CPUs: ${MODEL_DEDICATED_CPUS}${MODEL_ARGS:+, args: ${MODEL_ARGS}}"
+    [[ -z "${current}" || "${current}" == "${MODEL_NAME}" ]] || echo "  replaces: ${current}"
+    confirm "Deploy?"
+    ensure_secrets
+    install_model
+    # install_model also routed the gateway to it. Then kagent's ModelConfig; UI-made agents
+    # use default-model-config: point it here too (the next install sets it from config.yaml).
+    kagent_modelconfig "$(kagent_key)"
+    kubectl -n kagent patch modelconfig default-model-config --type merge \
+        -p "{\"spec\":{\"model\":\"${MODEL_NAME}\"}}" >/dev/null 2>&1 || true
+    ok "kagent ModelConfig ${MODEL_NAME} (agents: modelConfig: { name: ${MODEL_NAME} })"
+    summary
+}
+
+cmd_model_undeploy() {
+    need_cluster
+    local models pvcs r
+    models="$(deployed_models)"
+    pvcs="$(kubectl -n models get pvc -o name 2>/dev/null | grep -- '-weights$' || true)"
+    [[ -n "${models}" || ( "${PURGE}" == "true" && -n "${pvcs}" ) ]] || { info "no model deployed"; return; }
+    [[ -z "${models}" ]] || echo "Removes: $(sed 's|.*/||' <<<"${models}" | paste -sd, -), its ${GATEWAY} route and kagent ModelConfig"
+    if [[ "${PURGE}" == "true" && -n "${pvcs}" ]]; then
+        echo "and the downloaded weights: $(sed 's|.*/||' <<<"${pvcs}" | paste -sd, -)"
+    fi
+    confirm "Undeploy?"
+    for r in ${models}; do
+        kubectl -n models delete "${r}" --wait=true --timeout=5m >/dev/null
+        kubectl -n models delete httproute "${r##*/}" --ignore-not-found >/dev/null 2>&1 || true
+        ok "removed ${r##*/}"
+    done
+    if [[ "${GATEWAY}" == "litellm" ]]; then litellm_route remove; fi
+    kubectl -n kagent delete modelconfig -l app.kubernetes.io/managed-by=atk-lite --ignore-not-found >/dev/null 2>&1 || true
+    if [[ "${PURGE}" == "true" && -n "${pvcs}" ]]; then
+        for r in ${pvcs}; do   # <name>-weights and its download Job <name>-download
+            r="${r##*/}"
+            kubectl -n models delete job "${r%-weights}-download" --ignore-not-found >/dev/null
+            kubectl -n models delete pvc "${r}" --wait=true --timeout=5m >/dev/null
+            ok "deleted the weights ${r}"
+        done
+    fi
+    warn "Agents that use the model's ModelConfig (e.g. assistant) wait until: ./k3s/atk-lite.sh model deploy"
+}
+
+# One row per model: the deployed ones (InferenceService / LLMInferenceService) and the
+# one in config.yaml if it is not deployed. One kubectl call plus the kubelet's CPU manager
+# state, so it stays fast.
+cmd_model_status() {
+    local objs cpus
+    objs="$(kubectl -n models get isvc,llminferenceservice,pods -o json 2>/dev/null \
+        || kubectl -n models get isvc,pods -o json 2>/dev/null)" \
+        || die "no cluster (KUBECONFIG=${KUBECONFIG})"
+    cpus="$(sudo -n cat /var/lib/kubelet/cpu_manager_state 2>/dev/null || echo '{}')"
+    python3 -I -c '
+import json, sys
+items, state = json.loads(sys.argv[1])["items"], json.loads(sys.argv[2]).get("entries", {})
+kinds = {"InferenceService": "isvc", "LLMInferenceService": "llmisvc"}
+pods = [p for p in items if p["kind"] == "Pod" and p["status"].get("phase") == "Running"]
+def pinned(name):
+    for p in pods:
+        lab = p["metadata"].get("labels", {})
+        if name in (lab.get("app.kubernetes.io/name"), lab.get("serving.kserve.io/inferenceservice")):
+            return " ".join(state.get(p["metadata"]["uid"], {}).values()) or "-"
+    return "-"
+rows, names = [], set()
+for d in (x for x in items if x["kind"] in kinds):
+    name = d["metadata"]["name"]
+    pod = d["spec"]["predictor"] if d["kind"] == "InferenceService" else d["spec"]["template"]
+    c = pod["containers"][0]
+    cmd = " ".join(c.get("command") or [])
+    engine = ("iim" if "inference_runtime" in cmd or "inference-xeon" in c["image"] else
+              "ovms" if "ovms" in cmd or "model_server" in c["image"] else "vllm" if cmd.startswith("vllm") else "?")
+    req = c.get("resources", {}).get("requests", {})
+    names.add(name)
+    rows.append((name, kinds[d["kind"]], engine, req.get("cpu", "-"), req.get("memory", "-"), pinned(name), "yes"))
+name, kind, engine, cpu, memory = sys.argv[3:8]          # config.yaml (or options)
+if name not in names:
+    rows.append((name, "llmisvc" if kind == "llminferenceservice" else "isvc", engine, cpu, memory, "-", "no"))
+head = ("MODEL", "KIND", "ENGINE", "CPU", "MEMORY", "PINNED CPUS", "DEPLOYED")
+w = [max(len(r[i]) for r in [head] + rows) for i in range(len(head))]
+for r in [head] + sorted(rows, key=lambda r: (r[-1] != "yes", r[0])):
+    print("  ".join(v.ljust(w[i]) for i, v in enumerate(r)).rstrip())' \
+        "${objs}" "${cpus}" "${MODEL_NAME}" "${MODEL_KIND}" "${MODEL_ENGINE}" "${MODEL_CPU}" "${MODEL_MEMORY}"
+}
+
+cmd_model() {
+    case "${1:-}" in
+        deploy)   cmd_model_deploy ;;
+        undeploy) cmd_model_undeploy ;;
+        status)   cmd_model_status ;;
+        *) die "usage: ./k3s/atk-lite.sh model deploy|undeploy|status [options] (see --help)" ;;
+    esac
+}
+
 usage() { sed -n '/^# Usage/,/^# ====/{/^# ====/d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}"; }
 
-ARGS=()
-for arg in "$@"; do
-    case "${arg}" in
-        -y|--yes) YES=true ;;
-        -h|--help) usage; exit 0 ;;
-        *) ARGS+=("${arg}") ;;
-    esac
-done
-set -- "${ARGS[@]+"${ARGS[@]}"}"
-
+[[ "${HELP}" == "true" ]] && { usage; exit 0; }
 case "${1:-}" in
     "")        usage; exit 1 ;;
     install)   cmd_install ;;
     status)    cmd_status ;;
     validate)  cmd_validate ;;
+    model)     cmd_model "${2:-}" ;;
     uninstall) cmd_uninstall ;;
-    *) die "unknown command: $1 (install | status | validate | uninstall)" ;;
+    *) die "unknown command: $1 (install | status | validate | model | uninstall)" ;;
 esac
