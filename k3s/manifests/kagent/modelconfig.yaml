@@ -1,0 +1,23 @@
+# Copyright (C) 2025-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# The kagent ModelConfig for the deployed model, named after it (e.g. iim-qwen3-4b).
+# Agents reference it with modelConfig: { name: <model name> }. atk-lite.sh fills in the
+# placeholders and creates the Secret kagent-gateway-key with kagent's own gateway key
+# (a LiteLLM virtual key, or agentgateway's kagent key).
+# The kagent chart still creates default-model-config from the same values, as the
+# fallback for agents created in the UI.
+apiVersion: api.kagent.dev/v1alpha3
+kind: ModelConfig
+metadata:
+  name: ${MODEL_NAME}
+  namespace: kagent
+  labels: { app.kubernetes.io/managed-by: atk-lite }
+spec:
+  provider: OpenAI
+  model: ${MODEL_NAME}                   # the gateway routes by this name
+  apiKeySecret: kagent-gateway-key
+  apiKeySecretKey: OPENAI_API_KEY
+  stream: true
+  openAI:
+    apiFormat: chatCompletions           # the kagent default is the Responses API
+    baseUrl: ${MODEL_GATEWAY_URL}        # full DNS name: sandbox egress allows names, not IPs

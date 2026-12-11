@@ -1,6 +1,8 @@
 # Copyright (C) 2025-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 # A minimal agent for the smoke test (atk-lite.sh validate) and as a starting point.
+# Uses the ModelConfig of the deployed model (modelconfig.yaml); atk-lite.sh fills in
+# the model name.
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
 metadata:
@@ -9,7 +11,7 @@ metadata:
 spec:
   template:
     inline:
-      modelConfig: { name: default-model-config }
+      modelConfig: { name: ${MODEL_NAME} }
       description: General assistant on the Intel® Agent Toolkit
       systemPrompt: You are a concise, helpful assistant.
   harnessRef: { name: kagent-default }

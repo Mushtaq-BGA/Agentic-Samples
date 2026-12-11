@@ -1,6 +1,7 @@
 # Copyright (C) 2025-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
-# kagent chart values. Model and gateway URL: model-values.yaml (generated).
+# kagent chart values. The model name and gateway URL for the chart's default-model-config
+# are added by atk-lite.sh; agents use manifests/kagent/modelconfig.yaml.
 providers:
   openAI:
     config:

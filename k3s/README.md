@@ -109,12 +109,12 @@ To switch, change `gateway` and run `./k3s/atk-lite.sh install` again. It remove
 
 - **Model.** A one-time Job downloads `hf://Qwen/Qwen3-4B` (through the proxy) into the PVC `iim-qwen3-4b-weights`. KServe mounts it at `/mnt/models` and the IIM launcher serves it with the image's tuned profile, at `http://iim-qwen3-4b-predictor.models.svc.cluster.local/v1` (InferenceService) or `http://iim-qwen3-4b-kserve-workload-svc.models.svc.cluster.local:8000/v1` (LLMInferenceService).
 - **LiteLLM** routes `iim-qwen3-4b` (and the alias `Qwen/Qwen3-4B`) to that URL, and keeps keys and spend in Postgres. With `LITELLM_RUST_FIRST=true`, a Rust gateway takes the requests first. In 1.113.1 it answers `POST /v1/messages` itself and hands every other route, including `/v1/chat/completions`, to the Python proxy.
-- **kagent** uses LiteLLM as its OpenAI provider (`default-model-config`), with its own LiteLLM virtual key (alias `kagent`). Agents run in Substrate's gVisor sandboxes, which can only reach the URLs their egress policy allows. The model URL is allowed automatically; use full DNS names (`*.svc.cluster.local`). Agents cannot use the corporate proxy; LiteLLM makes any internet calls.
+- **kagent** uses LiteLLM as its OpenAI provider through the ModelConfig `<model name>` (`manifests/kagent/modelconfig.yaml`), with its own LiteLLM virtual key (alias `kagent`, Secret `kagent-gateway-key`). The kagent chart also creates `default-model-config` from the same values, for agents created in the UI. Agents run in Substrate's gVisor sandboxes, which can only reach the URLs their egress policy allows. The model URL is allowed automatically; use full DNS names (`*.svc.cluster.local`). Agents cannot use the corporate proxy; LiteLLM makes any internet calls.
 - **PostgreSQL.** One CloudNativePG cluster `postgres` (service `postgres-rw.postgres.svc.cluster.local`). The `litellm` database belongs to LiteLLM. The `kagent` database holds kagent's and Substrate's schemas, each with an owner and a read/write login, created with each project's own `setup.sql`.
 
 ## Agents
 
-`manifests/test-agent.yaml` defines `assistant`. Create more in the kagent UI, or as YAML:
+`manifests/kagent/test-agent.yaml` defines `assistant`, using the ModelConfig of the deployed model (`iim-qwen3-4b`). Create more in the kagent UI, or as YAML:
 
 ```yaml
 apiVersion: api.kagent.dev/v1alpha3
@@ -123,13 +123,13 @@ metadata: { name: my-agent, namespace: kagent }
 spec:
   template:
     inline:
-      modelConfig: { name: default-model-config }
+      modelConfig: { name: iim-qwen3-4b }   # the deployed model's ModelConfig
       description: What it does
       systemPrompt: How it behaves
   harnessRef: { name: kagent-default }
 ```
 
-Each running agent gets its own sandbox (1 CPU, 1 GiB by default; `config.runtimeDefaults` in `kagent/kagent-values.yaml`). The install uses kagent's `minimal` profile, which leaves out its ten sample agents.
+Each running agent gets its own sandbox (1 CPU, 1 GiB by default; `config.runtimeDefaults` in `values/kagent.yaml`). The install uses kagent's `minimal` profile, which leaves out its ten sample agents.
 
 ## Files
 
@@ -139,10 +139,11 @@ Each running agent gets its own sandbox (1 CPU, 1 GiB by default; `config.runtim
 | `atk-lite.sh` | install, status, validate, uninstall |
 | `values/cnpg-cluster.yaml` | PostgreSQL cluster, role and databases |
 | `values/litellm.yaml` | LiteLLM chart values (routes are generated into `values/litellm-models.yaml`) |
-| `kagent/kagent-values.yaml` | kagent chart values (`installer.yaml`, `model-values.yaml` and `atelet-values.yaml` are generated) |
+| `values/kagent.yaml` | kagent chart values (the installer config and the model and proxy values are generated into a temporary directory at install) |
 | `manifests/model/` | Model templates: `weights.yaml` (PVC + download Job), `inferenceservice.yaml` (+ `-route.yaml`), `llminferenceservice.yaml` (+ `-epp.yaml`), `engines/<engine>.yaml` |
-| `kagent/substrate-values.yaml` | Substrate CPU limits |
-| `manifests/test-agent.yaml` | The `assistant` agent |
+| `values/substrate.yaml` | Substrate and atelet CPU limits |
+| `manifests/kagent/modelconfig.yaml` | kagent ModelConfig for the deployed model (gateway URL, key Secret) |
+| `manifests/kagent/test-agent.yaml` | The `assistant` agent |
 | `.secrets` | Generated passwords and keys (mode 600, git-ignored); kept across runs |
 
 ## Notes
